@@ -108,6 +108,56 @@ uint32_t yyjson_version(void) {
 #   define GCC_HAS_CTZLL 0
 #endif
 
+/* SIMD support: enabled only when the compiler targets an available ISA. */
+#undef YYJSON_HAS_SIMD_SSE2
+#if !YYJSON_FREESTANDING && \
+    !YYJSON_DISABLE_SIMD && \
+    (!defined(YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS) || \
+    !YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS) && \
+    (defined(__SSE2__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#   define YYJSON_HAS_SIMD_SSE2 1
+#else
+#   define YYJSON_HAS_SIMD_SSE2 0
+#endif
+
+#undef YYJSON_HAS_SIMD_AVX2
+#if YYJSON_HAS_SIMD_SSE2 && defined(__AVX2__)
+#   define YYJSON_HAS_SIMD_AVX2 1
+#else
+#   define YYJSON_HAS_SIMD_AVX2 0
+#endif
+
+#undef YYJSON_HAS_SIMD_NEON
+#if !YYJSON_FREESTANDING && \
+    !YYJSON_DISABLE_SIMD && !YYJSON_HAS_SIMD_SSE2 && \
+    (!defined(YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS) || \
+    !YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS) && \
+    ((defined(__aarch64__) && defined(__ARM_NEON) && \
+    !defined(__ARM_BIG_ENDIAN)) || \
+    (defined(_M_ARM64) && !defined(_M_ARM64EC)))
+#   define YYJSON_HAS_SIMD_NEON 1
+#else
+#   define YYJSON_HAS_SIMD_NEON 0
+#endif
+
+#undef YYJSON_HAS_SIMD
+#if YYJSON_HAS_SIMD_SSE2 || YYJSON_HAS_SIMD_NEON
+#   define YYJSON_HAS_SIMD 1
+#else
+#   define YYJSON_HAS_SIMD 0
+#endif
+
+#if YYJSON_HAS_SIMD_SSE2
+#   include <emmintrin.h>
+#endif
+#if YYJSON_HAS_SIMD_AVX2
+#   include <immintrin.h>
+#endif
+#if YYJSON_HAS_SIMD_NEON
+#   include <arm_neon.h>
+#endif
+
 /* int128 type */
 #ifndef YYJSON_HAS_INT128
 #   if defined(__SIZEOF_INT128__) && (__SIZEOF_INT128__ == 16) && \
@@ -370,6 +420,10 @@ uint32_t yyjson_version(void) {
 #define repeat8_incr(x)   { x(0)  x(1)  x(2)  x(3)  x(4)  x(5)  x(6)  x(7)  }
 #define repeat16_incr(x)  { x(0)  x(1)  x(2)  x(3)  x(4)  x(5)  x(6)  x(7)  \
                             x(8)  x(9)  x(10) x(11) x(12) x(13) x(14) x(15) }
+#define repeat32_incr(x)  { x(0)  x(1)  x(2)  x(3)  x(4)  x(5)  x(6)  x(7)  \
+                            x(8)  x(9)  x(10) x(11) x(12) x(13) x(14) x(15) \
+                            x(16) x(17) x(18) x(19) x(20) x(21) x(22) x(23) \
+                            x(24) x(25) x(26) x(27) x(28) x(29) x(30) x(31) }
 #define repeat_in_1_18(x) { x(1)  x(2)  x(3)  x(4)  x(5)  x(6)  x(7)  x(8)  \
                             x(9)  x(10) x(11) x(12) x(13) x(14) x(15) x(16) \
                             x(17) x(18) }
@@ -420,6 +474,21 @@ uint32_t yyjson_version(void) {
 #   define gcc_load_barrier(val)
 #   define gcc_store_barrier(val)
 #   define gcc_full_barrier(val)
+#endif
+
+/**
+ Prevents the compiler from turning the enclosing branch into a conditional
+ move. It does not emit any instruction.
+
+ This is needed where a branch guards the update of a value that the branch
+ condition itself is computed from. Predicating such an update places the whole
+ computation of the condition on the loop-carried dependency chain, which is far
+ more expensive than a mispredicted branch when the branch is highly biased.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#   define keep_branch() __asm__ volatile("")
+#else
+#   define keep_branch()
 #endif
 
 
@@ -889,6 +958,26 @@ static_inline bool char_is_space(u8 c) {
     return !!(char_table1[c] & CHAR_TYPE_SPACE);
 }
 
+/**
+ Returns the position after a run of whitespace starting at `cur`.
+
+ Indentation is a run of spaces, so four of them are matched with a single
+ comparison, which is endian independent since all four bytes are equal. Four
+ bytes may always be read here: the buffer is followed by `YYJSON_PADDING_SIZE`
+ zeroed bytes, which are not spaces, so the loop stops at the first padding
+ byte at the latest and never reads beyond the padding.
+ */
+static_noinline u8 *skip_spaces(u8 *cur) {
+    u32 four;
+    for (;;) {
+        byte_copy_4(&four, cur);
+        if (four != 0x20202020UL) break;
+        cur += 4;
+    }
+    while (char_is_space(*cur)) cur++;
+    return cur;
+}
+
 /** Match an extended whitespace: [ \t\n\r\\v\\f], JSON5 whitespace. */
 static_inline bool char_is_space_ext(u8 c) {
     return !!(char_table1[c] & CHAR_TYPE_SPACE_EXT);
@@ -952,6 +1041,51 @@ static_inline bool char_is_nonzero(u8 d) {
 /** Match a digit: [0-9] */
 static_inline bool char_is_digit(u8 d) {
     return !!(char_table3[d] & CHAR_TYPE_DIGIT);
+}
+
+/**
+ Returns whether all four bytes of `v` are decimal digits. `v` is evaluated
+ more than once.
+
+ A byte is a digit if its high nibble is 3 and it is not above '9'. The latter
+ is true when adding 6 does not carry into the high nibble, so both tests fold
+ into a single comparison. A byte large enough to carry into the next one fails
+ its own test, which rejects the whole word anyway, so the order the bytes were
+ loaded in does not matter.
+ */
+#define dec_4_is_digits(v) \
+    ((((v) & 0xF0F0F0F0UL) | \
+      ((((v) + 0x06060606UL) & 0xF0F0F0F0UL) >> 4)) == 0x33333333UL)
+
+/**
+ Returns the position after a run of decimal digits starting at `cur`.
+
+ The first four digits are checked one at a time, so a number that is shorter
+ than that costs exactly what it did before, and only longer runs pay for the
+ word test.
+
+ `padded` tells whether the input is followed by `YYJSON_PADDING_SIZE` bytes,
+ which is what makes reading a word at a time legal: the padding is zeroed, so
+ it is not made of digits and stops the loop at the first padding byte at the
+ latest. `yyjson_read_number()` takes a plain null-terminated string, which
+ carries no such padding.
+ */
+static_inline u8 *skip_digits(u8 *cur, bool padded) {
+    u32 four;
+    if (!char_is_digit(cur[0])) return cur + 0;
+    if (!char_is_digit(cur[1])) return cur + 1;
+    if (!char_is_digit(cur[2])) return cur + 2;
+    if (!char_is_digit(cur[3])) return cur + 3;
+    cur += 4;
+    if (padded) {
+        for (;;) {
+            byte_copy_4(&four, cur);
+            if (!dec_4_is_digits(four)) break;
+            cur += 4;
+        }
+    }
+    while (char_is_digit(*cur)) cur++;
+    return cur;
 }
 
 /** Match an exponent character: [eE]. */
@@ -1070,6 +1204,49 @@ static const u8 hex_conv_table[256] = {
     0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0,
     0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0
 };
+
+#if !YYJSON_DISABLE_READER
+/**
+ This table is used to convert a two-character escape sequence to a byte.
+ The character following the backslash is mapped to the byte it produces;
+ every other character, including `u`, is mapped to zero.
+ (generated with misc/make_tables.c)
+ */
+static const u8 esc_conv_table[256] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2F,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x5C, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x0C, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x00,
+    0x00, 0x00, 0x0D, 0x00, 0x09, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+#endif /* YYJSON_DISABLE_READER */
 
 /** Load 4 hex characters to `u16`, return true on valid input. */
 static_inline bool hex_load_4(const u8 *src, u16 *dst) {
@@ -2062,6 +2239,220 @@ static_inline u32 u64_tz_bits(u64 v) {
 #endif
 }
 
+#if YYJSON_HAS_SIMD
+
+/** A pair of read/write positions in a string. */
+typedef struct { u8 *src; u8 *dst; } str_pos_pair;
+
+/**
+ Returns whether a SIMD chunk of `size` bytes can be loaded at `src`.
+
+ The input buffer is padded with `YYJSON_PADDING_SIZE` zeroed bytes, so a chunk
+ may overrun `eof` by at most that amount. A single signed comparison is used
+ here: if `src` is past `eof`, the difference is negative and the test fails,
+ so no separate `src <= eof` branch is required.
+ */
+#define simd_chunk_fits(src, eof, size) \
+    ((eof) - (src) >= (ptrdiff_t)((size) - YYJSON_PADDING_SIZE))
+
+/** Returns the last position a SIMD chunk of `size` bytes may be loaded at.
+    Only valid when `simd_chunk_fits()` holds, which keeps the result inside
+    the input buffer. Hoisting it out of a scan loop turns the bound check
+    into a single compare against a loop-invariant pointer. */
+#define simd_chunk_last(eof, size) \
+    ((eof) - (ptrdiff_t)((size) - YYJSON_PADDING_SIZE))
+
+/** Returns a bitmask of bytes that end a double-quoted ASCII run:
+    the quote, the backslash, a control character or a non-ASCII byte.
+    Bytes >= 0x80 are negative as signed, so a single signed compare covers
+    both control characters and non-ASCII bytes. */
+#if YYJSON_HAS_SIMD_AVX2
+static_inline u32 str_stop_mask_avx2(__m256i chunk) {
+    /*
+     The quote and the backslash are matched with a byte shuffle instead of two
+     compares: indexing the table with a byte yields that byte again only for
+     0x22 and 0x5C, since every other entry has a different low nibble. The
+     zero entries can only match a null byte, which stops the run anyway, and
+     a byte >= 0x80 shuffles in a zero and is caught by the compare below.
+     This keeps the whole test at two vector constants, which the compiler can
+     set up in far fewer instructions than three.
+     */
+    __m256i table = _mm256_setr_epi8(
+        0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, 0,
+        0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, 0);
+    __m256i limit = _mm256_set1_epi8(0x20);
+    __m256i quote_or_slash =
+        _mm256_cmpeq_epi8(chunk, _mm256_shuffle_epi8(table, chunk));
+    __m256i ctrl_or_non_ascii = _mm256_cmpgt_epi8(limit, chunk);
+    return (u32)_mm256_movemask_epi8(
+        _mm256_or_si256(quote_or_slash, ctrl_or_non_ascii));
+}
+#elif YYJSON_HAS_SIMD_SSE2
+static_inline u32 str_stop_mask_sse2(__m128i chunk) {
+    __m128i quote = _mm_set1_epi8('"');
+    __m128i slash = _mm_set1_epi8('\\');
+    __m128i limit = _mm_set1_epi8(0x20);
+    __m128i quote_mask = _mm_cmpeq_epi8(chunk, quote);
+    __m128i slash_mask = _mm_cmpeq_epi8(chunk, slash);
+    __m128i ctrl_or_non_ascii = _mm_cmplt_epi8(chunk, limit);
+    return (u32)_mm_movemask_epi8(_mm_or_si128(
+        _mm_or_si128(quote_mask, slash_mask), ctrl_or_non_ascii));
+}
+#else
+/** Returns 0xFF in each byte that ends a double-quoted ASCII run. */
+static_inline uint8x16_t str_stop_vec_neon(uint8x16_t chunk) {
+    uint8x16_t quote = vceqq_u8(chunk, vdupq_n_u8('"'));
+    uint8x16_t slash = vceqq_u8(chunk, vdupq_n_u8('\\'));
+    uint8x16_t ctrl_or_non_ascii =
+        vcltq_s8(vreinterpretq_s8_u8(chunk), vdupq_n_s8(0x20));
+    return vorrq_u8(vorrq_u8(quote, slash), ctrl_or_non_ascii);
+}
+
+/**
+ Narrows a vector of 0x00/0xFF bytes to a 64-bit mask with 4 bits per byte,
+ the first byte in the lowest bits. NEON has no byte movemask; this takes a
+ single narrowing shift.
+ */
+static_inline u64 neon_nibble_mask(uint8x16_t mask) {
+    return vget_lane_u64(vreinterpret_u64_u8(
+        vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0);
+}
+
+/** Returns the nibble mask of the bytes at `src` that end an ASCII run. */
+static_inline u64 str_stop_mask_neon(const u8 *src) {
+    return neon_nibble_mask(str_stop_vec_neon(vld1q_u8(src)));
+}
+#endif
+
+/**
+ Skips whole SIMD chunks of a double-quoted string that contain no quote,
+ backslash, control character or non-ASCII byte, and returns the position of
+ the first chunk that does (or the last position a chunk could be loaded at).
+
+ The exact stop position inside that chunk is deliberately *not* computed here.
+ Deriving it would require `src += count_trailing_zeros(mask)`, which puts the
+ whole load -> compare -> movemask -> tzcnt chain on the loop-carried dependency
+ that runs through every string of the document. Instead the mask only steers a
+ branch, so `src` always advances by a compile-time constant and the caller can
+ resolve the final bytes with its head dispatch (or its scalar unrolled loop),
+ whose exits are likewise constant offsets.
+
+ Only the widest available chunk size is used. A narrower fallback pass would
+ only ever apply to the last few bytes of the input, while its extra inlined
+ code makes the whole string parser measurably slower.
+ */
+static_inline u8 *str_ascii_skip_chunks(u8 *src, u8 *eof) {
+#if YYJSON_HAS_SIMD_AVX2
+    if (simd_chunk_fits(src, eof, 32)) {
+        u8 *last = simd_chunk_last(eof, 32);
+        do {
+            __m256i chunk =
+                _mm256_loadu_si256((const __m256i *)(const void *)src);
+            u32 mask = str_stop_mask_avx2(chunk);
+            if (mask) {
+                keep_branch();
+#if YYJSON_IS_REAL_GCC
+                /* Narrow the hit down to the 16-byte half that holds it,
+                   which starts the caller's next chunk test right at it.
+                   Testing the mask that was computed anyway keeps this
+                   a predicted branch plus a constant add.
+
+                   This is a pure hint, the caller resolves the same bytes
+                   without it. Only GCC profits: Clang generates markedly worse
+                   code around the refinement for strings of 16 to 48 bytes. */
+                if (!(mask & 0xFFFF)) src += 16;
+#endif
+                break;
+            }
+            src += 32;
+        } while (src <= last);
+    }
+#elif YYJSON_HAS_SIMD_SSE2
+    if (simd_chunk_fits(src, eof, 16)) {
+        u8 *last = simd_chunk_last(eof, 16);
+        do {
+            __m128i chunk =
+                _mm_loadu_si128((const __m128i *)(const void *)src);
+            if (str_stop_mask_sse2(chunk)) { keep_branch(); break; }
+            src += 16;
+        } while (src <= last);
+    }
+#else
+    if (simd_chunk_fits(src, eof, 16)) {
+        u8 *last = simd_chunk_last(eof, 16);
+        do {
+            if (str_stop_mask_neon(src)) { keep_branch(); break; }
+            src += 16;
+        } while (src <= last);
+    }
+#endif
+    return src;
+}
+
+/** Copies whole SIMD chunks of a double-quoted string that contain no quote,
+    backslash, control character or non-ASCII byte, see str_ascii_skip_chunks().
+    The positions are returned by value to keep them in the caller's registers. */
+static_inline str_pos_pair str_ascii_copy_chunks(u8 *src, u8 *dst, u8 *eof) {
+    str_pos_pair pos;
+#if YYJSON_HAS_SIMD_AVX2
+    if (simd_chunk_fits(src, eof, 32)) {
+        u8 *last = simd_chunk_last(eof, 32);
+        do {
+            __m256i chunk =
+                _mm256_loadu_si256((const __m256i *)(const void *)src);
+            u32 mask = str_stop_mask_avx2(chunk);
+            if (mask) {
+                keep_branch();
+#if YYJSON_IS_REAL_GCC
+                /* See the matching comment in str_ascii_skip_chunks(). */
+                if (!(mask & 0xFFFF)) {
+                    _mm_storeu_si128((__m128i *)(void *)dst,
+                                     _mm256_castsi256_si128(chunk));
+                    src += 16;
+                    dst += 16;
+                }
+#endif
+                break;
+            }
+            _mm256_storeu_si256((__m256i *)(void *)dst, chunk);
+            src += 32;
+            dst += 32;
+        } while (src <= last);
+    }
+#elif YYJSON_HAS_SIMD_SSE2
+    if (simd_chunk_fits(src, eof, 16)) {
+        u8 *last = simd_chunk_last(eof, 16);
+        do {
+            __m128i chunk =
+                _mm_loadu_si128((const __m128i *)(const void *)src);
+            if (str_stop_mask_sse2(chunk)) { keep_branch(); break; }
+            _mm_storeu_si128((__m128i *)(void *)dst, chunk);
+            src += 16;
+            dst += 16;
+        } while (src <= last);
+    }
+#else
+    if (simd_chunk_fits(src, eof, 16)) {
+        u8 *last = simd_chunk_last(eof, 16);
+        do {
+            uint8x16_t chunk = vld1q_u8(src);
+            if (neon_nibble_mask(str_stop_vec_neon(chunk))) {
+                keep_branch();
+                break;
+            }
+            vst1q_u8(dst, chunk);
+            src += 16;
+            dst += 16;
+        } while (src <= last);
+    }
+#endif
+    pos.src = src;
+    pos.dst = dst;
+    return pos;
+}
+
+#endif
+
 /** Multiplies two 64-bit unsigned integers (a * b),
     returns the 128-bit result as 'hi' and 'lo'. */
 static_inline void u128_mul(u64 a, u64 b, u64 *hi, u64 *lo) {
@@ -2271,12 +2662,61 @@ static const yyjson_alc YYJSON_DEFAULT_ALC = {
 
 #else /* YYJSON_FREESTANDING */
 
+/*
+ glibc serves a block of 32 MiB or more with a mapping of its own and returns
+ it to the kernel when freed, so each new block faults in page by page. Other
+ libcs may place a large block next to other allocations and are left alone.
+ See YYJSON_DISABLE_HUGE_PAGES.
+ */
+#if !YYJSON_DISABLE_HUGE_PAGES && defined(__linux__) && defined(__GLIBC__) && \
+    yyjson_has_include(<sys/mman.h>) && yyjson_has_include(<unistd.h>)
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(MADV_HUGEPAGE)
+#define YYJSON_HUGE_PAGE_ADVICE 1
+#endif
+#endif
+
+#if defined(YYJSON_HUGE_PAGE_ADVICE)
+#define HUGE_PAGE_MIN_BLOCK ((usize)32 << 20)
+
+static void huge_page_advise(void *ptr, usize size) {
+    /* Advise the whole mapping: advising a part would split it, and `mremap`
+       then fails and turns every `realloc` of the block into a copy. glibc
+       places a block with a mapping of its own two words after the start of
+       the mapping. A block in the heap, which glibc serves when mmap is
+       disabled or fails, is left alone, since the pages around it belong to
+       other allocations; only one that happens to start at that offset of a
+       page, such as the first block of a new heap, is advised as well. */
+    long page = sysconf(_SC_PAGESIZE); /* read from memory, not a syscall */
+    usize mask, beg, end;
+    if (page <= 0) return;
+    mask = (usize)page - 1;
+    if (((usize)ptr & mask) != 2 * sizeof(usize)) return;
+    beg = (usize)ptr & ~mask;
+    end = ((usize)ptr + size + mask) & ~mask;
+    madvise((void *)beg, end - beg, MADV_HUGEPAGE);
+}
+#endif
+
 /* default libc allocator */
 static void *default_malloc(void *ctx, usize size) {
+#if defined(YYJSON_HUGE_PAGE_ADVICE)
+    void *ptr = malloc(size);
+    if (ptr && size >= HUGE_PAGE_MIN_BLOCK) huge_page_advise(ptr, size);
+    return ptr;
+#else
     return malloc(size);
+#endif
 }
 static void *default_realloc(void *ctx, void *ptr, usize old_size, usize size) {
+#if defined(YYJSON_HUGE_PAGE_ADVICE)
+    ptr = realloc(ptr, size);
+    if (ptr && size >= HUGE_PAGE_MIN_BLOCK) huge_page_advise(ptr, size);
+    return ptr;
+#else
     return realloc(ptr, size);
+#endif
 }
 static void default_free(void *ctx, void *ptr) {
     free(ptr);
@@ -3354,7 +3794,8 @@ static_inline bool read_inf_or_nan(u8 **ptr, u8 **pre,
 
 /** Read a JSON number as raw string. */
 static_noinline bool read_num_raw(u8 **ptr, u8 **pre, yyjson_read_flag flg,
-                                  yyjson_val *val, const char **msg) {
+                                  yyjson_val *val, const char **msg,
+                                  bool padded) {
 #define return_err(_pos, _msg) do { \
     *msg = _msg; *end = _pos; return false; \
 } while (false)
@@ -3403,7 +3844,7 @@ static_noinline bool read_num_raw(u8 **ptr, u8 **pre, yyjson_read_flag flg,
             return_raw();
         }
     } else {
-        while (char_is_digit(*cur)) cur++;
+        cur = skip_digits(cur, padded);
         if (!char_is_fp(*cur)) return_raw();
     }
 
@@ -3418,7 +3859,7 @@ read_double:
                 return_err(cur, "no digit after decimal point");
             }
         }
-        while (char_is_digit(*cur)) cur++;
+        cur = skip_digits(cur, padded);
     }
 
     /* read exponent part */
@@ -3427,7 +3868,7 @@ read_double:
         if (!char_is_digit(*cur)) {
             return_err(cur, "no digit after exponent sign");
         }
-        while (char_is_digit(*cur)) cur++;
+        cur = skip_digits(cur, padded);
     }
 
     return_raw();
@@ -3951,6 +4392,71 @@ static_inline u64 diy_fp_to_ieee_raw(diy_fp fp) {
  *============================================================================*/
 
 /**
+ The number of significant digits a number must have before the reader
+ switches from reading one digit at a time to reading four at a time.
+
+ It may not exceed `U64_SAFE_DIG - 8`, because the first four or eight digits
+ are added to the significand before the digit budget is tested again, nor 18,
+ which is the last position the unrolled reader defines a label for.
+ */
+#define DEC_4_MIN_DIG 8
+
+/**
+ Reads four consecutive decimal digits at `ptr` and stores their value in
+ `val`. Returns false if the four bytes are not all digits, leaving `val`
+ unchanged.
+
+ The bytes are always combined in little-endian order, so the digit read at
+ `ptr` ends up in the lowest byte on any host and a single load is emitted.
+
+ Four bytes may only be read when the input is followed by
+ `YYJSON_PADDING_SIZE` bytes, which is why the callers test `padded` first.
+ */
+static_inline bool read_dec_4(const u8 *ptr, u32 *val) {
+    u32 v = ((u32)ptr[0]) | ((u32)ptr[1] << 8) |
+            ((u32)ptr[2] << 16) | ((u32)ptr[3] << 24);
+    if (!dec_4_is_digits(v)) return false;
+    /*
+     Fold the four digits pairwise: each multiply shifts one digit of a pair
+     onto the other and adds them, which leaves the pair value in a single
+     byte, then the two pairs in a single half-word.
+     */
+    v &= 0x0F0F0F0FUL;
+    v = (u32)(v * 2561UL) >> 8;
+    *val = (u32)((v & 0x00FF00FFUL) * 6553601UL) >> 16;
+    return true;
+}
+
+#if YYJSON_ENDIAN == YYJSON_LITTLE_ENDIAN && \
+    !YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS && \
+    (defined(__LP64__) || defined(_WIN64))
+#define YYJSON_READ_DEC_8 1
+
+/**
+ Reads eight consecutive decimal digits at `ptr`, as read_dec_4() does with
+ four. Only call it when the first four bytes are known to be digits: they
+ lie before the end of the input then, so the eight bytes end within the
+ `YYJSON_PADDING_SIZE` bytes that follow it.
+ */
+static_inline bool read_dec_8(const u8 *ptr, u64 *val) {
+    u64 v;
+    memcpy(&v, ptr, 8);
+    if (((v & U64(0xF0F0F0F0, 0xF0F0F0F0)) |
+         (((v + U64(0x06060606, 0x06060606)) &
+           U64(0xF0F0F0F0, 0xF0F0F0F0)) >> 4)) !=
+        U64(0x33333333, 0x33333333)) return false;
+    v &= U64(0x0F0F0F0F, 0x0F0F0F0F);
+    v = (v * 2561) >> 8;
+    v = ((v & U64(0x00FF00FF, 0x00FF00FF)) * 6553601) >> 16;
+    *val = ((v & U64(0x0000FFFF, 0x0000FFFF)) * U64(0x00002710, 0x00000001))
+           >> 32;
+    return true;
+}
+#else
+#define YYJSON_READ_DEC_8 0
+#endif
+
+/**
  Read a JSON number.
 
  1. This function assume that the floating-point number is in IEEE-754 format.
@@ -3960,7 +4466,7 @@ static_inline u64 diy_fp_to_ieee_raw(diy_fp fp) {
  3. This function (with inline attribute) may generate a lot of instructions.
  */
 static_inline bool read_num(u8 **ptr, u8 **pre, yyjson_read_flag flg,
-                            yyjson_val *val, const char **msg) {
+                            yyjson_val *val, const char **msg, bool padded) {
 #define return_err(_pos, _msg) do { \
     *msg = _msg; \
     *end = _pos; \
@@ -4015,6 +4521,7 @@ static_inline bool read_num(u8 **ptr, u8 **pre, yyjson_read_flag flg,
     i64 exp_sig = 0; /* temporary exponent number from significant part */
     i64 exp_lit = 0; /* temporary exponent number from exponent literal part */
     u64 num; /* temporary number for reading */
+    u32 num4; /* temporary four-digit number for reading */
     u8 *tmp; /* temporary cursor for reading */
 
     u8 *hdr = *ptr;
@@ -4024,7 +4531,7 @@ static_inline bool read_num(u8 **ptr, u8 **pre, yyjson_read_flag flg,
 
     /* read number as raw string if has `YYJSON_READ_NUMBER_AS_RAW` flag */
     if (has_flg(NUMBER_AS_RAW)) {
-        return read_num_raw(ptr, pre, flg, val, msg);
+        return read_num_raw(ptr, pre, flg, val, msg, padded);
     }
 
     sign = (*hdr == '-');
@@ -4128,6 +4635,9 @@ leading_dot:
     /* read fraction part */
 #define expr_frac(i) \
     digi_frac_##i: \
+    if ((i) == DEC_4_MIN_DIG && padded && read_dec_4(cur + (i) + 1, &num4)) { \
+        num = (i); goto digi_frac_read; \
+    } \
     if (likely((num = (u64)(cur[i + 1] - (u8)'0')) <= 9)) \
         sig = num + sig * 10; \
     else { goto digi_stop_##i; }
@@ -4146,6 +4656,47 @@ leading_dot:
     goto digi_frac_end;
     repeat_in_1_18(expr_stop)
 #undef expr_stop
+
+
+    /*
+     Read the rest of a long fraction part, same as the unrolled code above.
+     Entered with `num4` holding the next four digits, `num` the digit count
+     already in `sig`, and `cur + num + 1` the first of those four digits.
+
+     Reading four digits at a time shortens the dependency chain of four
+     multiply-adds to a single one, and replaces four unpredictable branches
+     with a single test. The hand-off sits inside the unrolled code rather
+     than at its entry, so that only numbers long enough to profit from it
+     ever reach the test.
+     */
+digi_frac_read:
+    cur += num + 1;
+#if YYJSON_READ_DEC_8
+    {
+        u64 num8;
+        if (read_dec_8(cur, &num8)) {
+            sig = sig * 100000000 + num8;
+            cur += 8;
+            num += 8;
+            goto digi_frac_tail;
+        }
+    }
+#endif
+    do {
+        sig = sig * 10000 + num4;
+        cur += 4;
+        num += 4;
+    } while (num <= U64_SAFE_DIG - 4 && read_dec_4(cur, &num4));
+#if YYJSON_READ_DEC_8
+digi_frac_tail:
+#endif
+    while (num < U64_SAFE_DIG && char_is_digit(*cur)) {
+        sig = sig * 10 + (u64)(*cur - '0');
+        cur++;
+        num++;
+    }
+    if (likely(!char_is_digit(*cur))) goto digi_frac_end; /* fraction end */
+    goto digi_frac_more; /* read more digits in fraction part */
 
 
     /* read more digits in integral part */
@@ -4590,7 +5141,7 @@ digi_finish:
  This function use libc's strtod() to read floating-point number.
  */
 static_inline bool read_num(u8 **ptr, u8 **pre, yyjson_read_flag flg,
-                            yyjson_val *val, const char **msg) {
+                            yyjson_val *val, const char **msg, bool padded) {
 #define return_err(_pos, _msg) do { \
     *msg = _msg; \
     *end = _pos; \
@@ -4644,7 +5195,7 @@ static_inline bool read_num(u8 **ptr, u8 **pre, yyjson_read_flag flg,
 
     /* read number as raw string if has `YYJSON_READ_NUMBER_AS_RAW` flag */
     if (has_flg(NUMBER_AS_RAW)) {
-        return read_num_raw(ptr, pre, flg, val, msg);
+        return read_num_raw(ptr, pre, flg, val, msg, padded);
     }
 
     sign = (*hdr == '-');
@@ -4865,6 +5416,48 @@ static_inline bool read_uni_esc(u8 **src_ptr, u8 **dst_ptr, const char **msg) {
 #undef return_err
 }
 
+/* Keep word loads inside the input. The scalar parser handles the public
+   padding and all platforms without efficient little-endian word access. */
+#if YYJSON_ENDIAN == YYJSON_LITTLE_ENDIAN && \
+    !YYJSON_DISABLE_UNALIGNED_MEMORY_ACCESS && !YYJSON_FREESTANDING && \
+    (defined(__LP64__) || defined(_WIN64)) && \
+    (GCC_HAS_CTZLL || MSC_HAS_BIT_SCAN_64)
+#define YYJSON_READ_WORD_SCAN 1
+
+/** Find the end of an ASCII run after the initial scalar scan. */
+static_noinline u8 *read_ascii_long(u8 *cur, const u8 *end) {
+    while (end - cur >= 8) {
+        u64 word, quote_or_ctrl, backslash, stop;
+        memcpy(&word, cur, 8);
+        /* XOR maps '"' to 0x20 and preserves the range of control bytes. */
+        quote_or_ctrl = (word ^ U64(0x02020202, 0x02020202)) -
+                        U64(0x21212121, 0x21212121);
+        backslash = (word ^ U64(0x5C5C5C5C, 0x5C5C5C5C)) -
+                    U64(0x01010101, 0x01010101);
+        /* A borrow can only introduce another match after the first one. */
+        stop = (word | quote_or_ctrl | backslash) & U64(0x80808080, 0x80808080);
+        if (stop) return cur + u64_tz_bits(stop) / 8;
+        cur += 8;
+    }
+    while (cur < end && char_is_ascii_skip(*cur)) cur++;
+    return cur;
+}
+#else
+#define YYJSON_READ_WORD_SCAN 0
+#endif
+
+#if YYJSON_HAS_SIMD
+/* Where read_str_copy() enters the copy loops. */
+#define STR_COPY_ESCAPE 0
+#define STR_COPY_ASCII 1
+#define STR_COPY_UTF8 2
+
+static_inline bool read_str_copy(u8 quo, u8 *hdr, u8 **end, u8 *src,
+                                 u8 *dst, u8 *eof, yyjson_read_flag flg,
+                                 yyjson_val *val, const char **msg,
+                                 u8 *con[2], u8 entry);
+#endif
+
 /**
  Read a JSON string.
  @param quo The quote character (single quote or double quote).
@@ -4874,10 +5467,12 @@ static_inline bool read_uni_esc(u8 **src_ptr, u8 **dst_ptr, const char **msg) {
  @param val The string value to be written.
  @param msg The error message pointer.
  @param con Continuation for incremental parsing.
+ @param scan_long Use the word scanner after a plain ASCII prefix.
  @return Whether success.
  */
 static_inline bool read_str_opt(u8 quo, u8 **ptr, u8 *eof, yyjson_read_flag flg,
-                                yyjson_val *val, const char **msg, u8 *con[2]) {
+                                yyjson_val *val, const char **msg, u8 *con[2],
+                                bool scan_long) {
     /*
      GCC may sometimes load variables into registers too early, causing
      unnecessary instructions and performance degradation. This inline assembly
@@ -4898,12 +5493,20 @@ static_inline bool read_str_opt(u8 quo, u8 **ptr, u8 *eof, yyjson_read_flag flg,
     u8 **end = ptr;
     u8 *src = hdr, *dst = NULL, *pos;
     u32 uni, tmp;
+#if !YYJSON_READ_WORD_SCAN || YYJSON_HAS_SIMD
+    (void)scan_long;
+#endif
 
     /* Resume incremental parsing. */
     if (con && unlikely(con[0])) {
         src = con[0];
         dst = con[1];
+#if YYJSON_HAS_SIMD
+        if (dst) return read_str_copy(quo, hdr, end, src, dst, eof, flg,
+                                      val, msg, con, STR_COPY_ASCII);
+#else
         if (dst) goto copy_ascii;
+#endif
     }
 
 skip_ascii:
@@ -4921,6 +5524,53 @@ skip_ascii:
      })
      */
     if (quo == '"') {
+#if YYJSON_HAS_SIMD
+    /*
+     With SIMD, the first chunk of the string is tested at once and the exact
+     stop position is dispatched through a jump table. Every case advances
+     `src` by a constant, so the position is predicted by the indirect branch
+     like the exits of the unrolled round below, instead of waiting for the
+     result of `count_trailing_zeros(mask)`. This replaces a load, a table
+     lookup and a branch per byte with a few instructions per string.
+     */
+#if YYJSON_HAS_SIMD_AVX2
+#define str_head_size 32
+#define str_head_mask(src) str_stop_mask_avx2( \
+    _mm256_loadu_si256((const __m256i *)(const void *)(src)))
+#define str_head_index(mask) u64_tz_bits(mask)
+#define str_head_cases repeat32_incr
+#elif YYJSON_HAS_SIMD_SSE2
+#define str_head_size 16
+#define str_head_mask(src) str_stop_mask_sse2( \
+    _mm_loadu_si128((const __m128i *)(const void *)(src)))
+#define str_head_index(mask) u64_tz_bits(mask)
+#define str_head_cases repeat16_incr
+#else
+#define str_head_size 16
+#define str_head_mask(src) str_stop_mask_neon(src)
+#define str_head_index(mask) (u64_tz_bits(mask) >> 2)
+#define str_head_cases repeat16_incr
+#endif
+#define expr_case(i) case i: src += i; goto skip_ascii_end;
+    if (simd_chunk_fits(src, eof, str_head_size)) {
+        u64 head = str_head_mask(src);
+        if (likely(head)) {
+            switch (str_head_index(head)) {
+                str_head_cases(expr_case)
+                default: break;
+            }
+        }
+        src += str_head_size;
+        src = str_ascii_skip_chunks(src, eof);
+        goto skip_ascii;
+    }
+#undef expr_case
+#undef str_head_cases
+#undef str_head_index
+#undef str_head_mask
+#undef str_head_size
+#endif
+
 #define expr_jump(i) \
     if (likely(char_is_ascii_skip(src[i]))) {} \
     else goto skip_ascii_stop##i;
@@ -4930,8 +5580,21 @@ skip_ascii:
     src += i; \
     goto skip_ascii_end;
 
+    /* With SIMD, only the tail of the input where no chunk fits gets here. */
     repeat16_incr(expr_jump)
     src += 16;
+#if YYJSON_HAS_SIMD
+    /*
+     The head test above did not fit, so this scan fails its bound check at
+     once. It is kept because GCC lays out the string parser worse without it.
+     */
+    src = str_ascii_skip_chunks(src, eof);
+#elif YYJSON_READ_WORD_SCAN
+    if (scan_long) {
+        src = read_ascii_long(src, eof);
+        goto skip_ascii_end;
+    }
+#endif
     goto skip_ascii;
     repeat16_incr(expr_stop)
 
@@ -5013,77 +5676,105 @@ skip_utf8:
                 return_err(src, "invalid UTF-8 encoding in string");
             }
             /* invalid UTF-8 should not be marked as NOESC, copy it */
+#if YYJSON_HAS_SIMD
+            return read_str_copy(quo, hdr, end, src, src, eof, flg, val, msg,
+                                 con, STR_COPY_UTF8);
+#else
             dst = src;
             goto copy_utf8;
+#endif
         }
         goto skip_ascii;
     }
 
-    /* The escape character appears, we need to copy it. */
+#if YYJSON_HAS_SIMD
+    return read_str_copy(quo, hdr, end, src, src, eof, flg, val, msg, con,
+                         STR_COPY_ESCAPE);
+#undef return_err
+}
+
+/** Read the remainder of a JSON string that contains escaped characters. */
+static_inline bool read_str_copy(u8 quo, u8 *hdr, u8 **end, u8 *src,
+                                 u8 *dst, u8 *eof, yyjson_read_flag flg,
+                                 yyjson_val *val, const char **msg,
+                                 u8 *con[2], u8 entry) {
+#define return_err(_end, _msg) do { \
+    *msg = _msg; \
+    *end = _end; \
+    if (con) { con[0] = _end; con[1] = dst; } \
+    return false; \
+} while (false)
+
+    u8 *pos;
+    u32 uni, tmp;
+
+    /* Resuming incremental parsing continues the ASCII copy loop, matching
+       the non-SIMD build where `read_str_opt` jumps directly to `copy_ascii`.
+       Entering at `copy_escape` would misread a plain ASCII byte as a
+       control character. */
+    if (unlikely(entry == STR_COPY_ASCII)) goto copy_ascii;
+    if (unlikely(entry == STR_COPY_UTF8)) goto copy_utf8;
+#else
     dst = src;
+#endif
+
 copy_escape:
     if (likely(*src == '\\')) {
-        switch (*++src) {
-            case '"':  *dst++ = '"';  src++; break;
-            case '\\': *dst++ = '\\'; src++; break;
-            case '/':  *dst++ = '/';  src++; break;
-            case 'b':  *dst++ = '\b'; src++; break;
-            case 'f':  *dst++ = '\f'; src++; break;
-            case 'n':  *dst++ = '\n'; src++; break;
-            case 'r':  *dst++ = '\r'; src++; break;
-            case 't':  *dst++ = '\t'; src++; break;
-            case 'u':
-                src--;
-                if (!read_uni_esc(&src, &dst, msg)) return_err(src, *msg);
-                break;
-            default: {
-                if (has_allow(EXT_ESCAPE)) {
-                    /* read extended escape (non-standard) */
-                    switch (*src) {
-                        case '\'': *dst++ = '\''; src++; break;
-                        case 'a':  *dst++ = '\a'; src++; break;
-                        case 'v':  *dst++ = '\v'; src++; break;
-                        case '?':  *dst++ = '\?'; src++; break;
-                        case 'e':  *dst++ = 0x1B; src++; break;
-                        case '0':
-                            if (!char_is_digit(src[1])) {
-                                *dst++ = '\0'; src++; break;
-                            }
-                            return_err(src - 1, "octal escape is not allowed");
-                        case '1': case '2': case '3': case '4':
-                        case '5': case '6': case '7': case '8': case '9':
-                            return_err(src - 1, "invalid number escape");
-                        case 'x': {
-                            u8 c;
-                            if (hex_load_2(src + 1, &c)) {
-                                src += 3;
-                                if (c <= 0x7F) { /* 1-byte ASCII */
-                                    *dst++ = c;
-                                } else { /* 2-byte UTF-8 */
-                                    *dst++ = (u8)(0xC0 | (c >> 6));
-                                    *dst++ = (u8)(0x80 | (c & 0x3F));
-                                }
-                                break;
-                            }
-                            return_err(src - 1, "invalid hex escape");
-                        }
-                        case '\n': src++; break;
-                        case '\r': src++; src += (*src == '\n'); break;
-                        case 0xE2: /* Line terminator: U+2028, U+2029 */
-                            if ((src[1] == 0x80 && src[2] == 0xA8) ||
-                                (src[1] == 0x80 && src[2] == 0xA9)) {
-                                src += 3;
-                            }
-                            break;
-                        default:
-                            break; /* skip */
+        u8 esc = esc_conv_table[*++src];
+        if (likely(esc != 0)) {
+            /* One of ["\\/bfnrt], resolved with a table load: which escape
+               follows is hard to predict, so dispatching on the character
+               costs a mispredicted indirect branch on nearly every escape. */
+            *dst++ = esc;
+            src++;
+        } else if (likely(*src == 'u')) {
+            src--;
+            if (!read_uni_esc(&src, &dst, msg)) return_err(src, *msg);
+        } else if (has_allow(EXT_ESCAPE)) {
+            /* read extended escape (non-standard) */
+            switch (*src) {
+                case '\'': *dst++ = '\''; src++; break;
+                case 'a':  *dst++ = '\a'; src++; break;
+                case 'v':  *dst++ = '\v'; src++; break;
+                case '?':  *dst++ = '\?'; src++; break;
+                case 'e':  *dst++ = 0x1B; src++; break;
+                case '0':
+                    if (!char_is_digit(src[1])) {
+                        *dst++ = '\0'; src++; break;
                     }
-                } else if (quo == '\'' && *src == '\'') {
-                    *dst++ = '\''; src++; break;
-                } else {
-                    return_err(src - 1, "invalid escaped sequence in string");
+                    return_err(src - 1, "octal escape is not allowed");
+                case '1': case '2': case '3': case '4':
+                case '5': case '6': case '7': case '8': case '9':
+                    return_err(src - 1, "invalid number escape");
+                case 'x': {
+                    u8 c;
+                    if (hex_load_2(src + 1, &c)) {
+                        src += 3;
+                        if (c <= 0x7F) { /* 1-byte ASCII */
+                            *dst++ = c;
+                        } else { /* 2-byte UTF-8 */
+                            *dst++ = (u8)(0xC0 | (c >> 6));
+                            *dst++ = (u8)(0x80 | (c & 0x3F));
+                        }
+                        break;
+                    }
+                    return_err(src - 1, "invalid hex escape");
                 }
+                case '\n': src++; break;
+                case '\r': src++; src += (*src == '\n'); break;
+                case 0xE2: /* Line terminator: U+2028, U+2029 */
+                    if ((src[1] == 0x80 && src[2] == 0xA8) ||
+                        (src[1] == 0x80 && src[2] == 0xA9)) {
+                        src += 3;
+                    }
+                    break;
+                default:
+                    break; /* skip */
             }
+        } else if (quo == '\'' && *src == '\'') {
+            *dst++ = '\''; src++;
+        } else {
+            return_err(src - 1, "invalid escaped sequence in string");
         }
     } else if (likely(*src == quo)) {
         val->tag = ((u64)(dst - hdr) << YYJSON_TAG_BIT) | YYJSON_TYPE_STR;
@@ -5126,6 +5817,15 @@ copy_ascii:
 
     byte_move_16(dst, src);
     dst += 16; src += 16;
+#if YYJSON_HAS_SIMD
+    /* Only strings longer than the unrolled round above reach the SIMD copy,
+       which leaves the exact stop to that round. See str_ascii_copy_chunks(). */
+    if (quo == '"') {
+        str_pos_pair simd_pos = str_ascii_copy_chunks(src, dst, eof);
+        src = simd_pos.src;
+        dst = simd_pos.dst;
+    }
+#endif
     goto copy_ascii;
 
     /*
@@ -5200,17 +5900,17 @@ copy_utf8:
 
 static_inline bool read_str(u8 **ptr, u8 *eof, yyjson_read_flag flg,
                             yyjson_val *val, const char **msg) {
-    return read_str_opt('\"', ptr, eof, flg, val, msg, NULL);
+    return read_str_opt('\"', ptr, eof, flg, val, msg, NULL, false);
 }
 
 static_inline bool read_str_con(u8 **ptr, u8 *eof, yyjson_read_flag flg,
                                 yyjson_val *val, const char **msg, u8 **con) {
-    return read_str_opt('\"', ptr, eof, flg, val, msg, con);
+    return read_str_opt('\"', ptr, eof, flg, val, msg, con, false);
 }
 
 static_noinline bool read_str_sq(u8 **ptr, u8 *eof, yyjson_read_flag flg,
                                  yyjson_val *val, const char **msg) {
-    return read_str_opt('\'', ptr, eof, flg, val, msg, NULL);
+    return read_str_opt('\'', ptr, eof, flg, val, msg, NULL, false);
 }
 
 /** Read unquoted key (identifier name). */
@@ -5403,7 +6103,7 @@ static_noinline yyjson_doc *read_root_single(u8 *hdr, u8 *cur, u8 *eof,
     val = val_hdr + hdr_len;
 
     if (char_is_num(*cur)) {
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto doc_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto doc_end;
         goto fail_number;
     }
     if (*cur == '"') {
@@ -5437,7 +6137,7 @@ static_noinline yyjson_doc *read_root_single(u8 *hdr, u8 *cur, u8 *eof,
 doc_end:
     /* check invalid contents after json document */
     if (unlikely(cur < eof) && !has_flg(STOP_WHEN_DONE)) {
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
             if (!skip_trivia(&cur, eof, flg) && cur == eof) {
                 goto fail_comment;
@@ -5473,7 +6173,7 @@ fail_depth:         return_err(cur, DEPTH, MSG_DEPTH);
 static_inline yyjson_doc *read_root_minify(u8 *hdr, u8 *cur, u8 *eof,
                                            yyjson_alc alc,
                                            yyjson_read_flag flg,
-                                           yyjson_read_err *err) {
+                                           yyjson_read_err *err, bool scan_long) {
 #define return_err(_pos, _code, _msg) do { \
     if (is_truncated_end(hdr, _pos, eof, YYJSON_READ_ERROR_##_code, flg)) { \
         err->pos = (usize)(eof - hdr); \
@@ -5585,13 +6285,14 @@ arr_val_begin:
     if (char_is_num(*cur)) {
         val_incr();
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto arr_val_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto arr_val_end;
         goto fail_number;
     }
     if (*cur == '"') {
         val_incr();
         ctn_len++;
-        if (likely(read_str(&cur, eof, flg, val, &msg))) goto arr_val_end;
+        if (likely(read_str_opt('"', &cur, eof, flg, val, &msg,
+                                NULL, scan_long))) goto arr_val_end;
         goto fail_string;
     }
     if (*cur == 't') {
@@ -5706,7 +6407,8 @@ obj_key_begin:
     if (likely(*cur == '"')) {
         val_incr();
         ctn_len++;
-        if (likely(read_str(&cur, eof, flg, val, &msg))) goto obj_key_end;
+        if (likely(read_str_opt('"', &cur, eof, flg, val, &msg,
+                                NULL, scan_long))) goto obj_key_end;
         goto fail_string;
     }
     if (likely(*cur == '}')) {
@@ -5759,13 +6461,14 @@ obj_val_begin:
     if (*cur == '"') {
         val++;
         ctn_len++;
-        if (likely(read_str(&cur, eof, flg, val, &msg))) goto obj_val_end;
+        if (likely(read_str_opt('"', &cur, eof, flg, val, &msg,
+                                NULL, scan_long))) goto obj_val_end;
         goto fail_string;
     }
     if (char_is_num(*cur)) {
         val++;
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto obj_val_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto obj_val_end;
         goto fail_number;
     }
     if (*cur == '{') {
@@ -5860,7 +6563,7 @@ obj_end:
 doc_end:
     /* check invalid contents after json document */
     if (unlikely(cur < eof) && !has_flg(STOP_WHEN_DONE)) {
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
             if (!skip_trivia(&cur, eof, flg) && cur == eof) {
                 goto fail_comment;
@@ -5898,11 +6601,58 @@ fail_depth:             return_err(cur, DEPTH, MSG_DEPTH);
 #undef return_err
 }
 
-/** Read JSON document (accept all style, but optimized for pretty). */
-static_inline yyjson_doc *read_root_pretty(u8 *hdr, u8 *cur, u8 *eof,
-                                           yyjson_alc alc,
-                                           yyjson_read_flag flg,
-                                           yyjson_read_err *err) {
+#if YYJSON_HAS_SIMD
+/**
+ Returns whether `cur` starts with exactly `ind` spaces, that is `ind` spaces
+ followed by another character. The x86 variants read 32 bytes, so `ind` must
+ be less than 32 to match. The NEON variant reads 16-byte chunks up to and
+ including the one that holds the end of the indentation, so it matches any
+ depth. The caller checks with indent_fits() that these bytes are readable.
+ */
+#if YYJSON_HAS_SIMD_NEON
+#define indent_fits(_ptr, _ind) (eof - (_ptr) > (ptrdiff_t)((_ind) + 16))
+#else
+#define indent_fits(_ptr, _ind) (eof - (_ptr) > 32)
+#endif
+
+static_inline bool indent_match(const u8 *cur, usize ind) {
+#if YYJSON_HAS_SIMD_NEON
+    uint8x16_t sp = vdupq_n_u8(' ');
+    u64 m;
+    while (ind >= 16) {
+        if (~neon_nibble_mask(vceqq_u8(vld1q_u8(cur), sp))) return false;
+        cur += 16;
+        ind -= 16;
+    }
+    m = ~neon_nibble_mask(vceqq_u8(vld1q_u8(cur), sp));
+    return m && (u64_tz_bits(m) >> 2) == ind;
+#else
+    u32 m;
+#if YYJSON_HAS_SIMD_AVX2
+    __m256i c = _mm256_loadu_si256((const __m256i *)(const void *)cur);
+    m = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c, _mm256_set1_epi8(' ')));
+#else
+    __m128i sp = _mm_set1_epi8(' ');
+    __m128i c0 = _mm_loadu_si128((const __m128i *)(const void *)cur);
+    __m128i c1 = _mm_loadu_si128((const __m128i *)(const void *)(cur + 16));
+    m = (u32)_mm_movemask_epi8(_mm_cmpeq_epi8(c0, sp)) |
+        ((u32)_mm_movemask_epi8(_mm_cmpeq_epi8(c1, sp)) << 16);
+#endif
+    return u64_tz_bits(~(u64)m) == ind;
+#endif
+}
+#endif
+
+/**
+ Read JSON document (accept all style, but optimized for pretty).
+
+ Kept out of line, so that it does not share one register allocation with the
+ minified reader and changes to one of them do not perturb the other.
+ */
+static_noinline yyjson_doc *read_root_pretty(u8 *hdr, u8 *cur, u8 *eof,
+                                             yyjson_alc alc,
+                                             yyjson_read_flag flg,
+                                             yyjson_read_err *err) {
 #define return_err(_pos, _code, _msg) do { \
     if (is_truncated_end(hdr, _pos, eof, YYJSON_READ_ERROR_##_code, flg)) { \
         err->pos = (usize)(eof - hdr); \
@@ -5916,6 +6666,46 @@ static_inline yyjson_doc *read_root_pretty(u8 *hdr, u8 *cur, u8 *eof,
     if (val_hdr) alc.free(alc.ctx, val_hdr); \
     return NULL; \
 } while (false)
+
+/*
+ Pretty-printed documents indent each line by the depth of the line times a
+ fixed width, so the indentation that follows a line break is known before it
+ is read. It is checked with a single vector comparison and skipped at once,
+ where the loop below takes one iteration per two spaces and a mispredicted
+ exit whenever the depth changes. Any other layout falls back to the loop.
+ */
+#if YYJSON_HAS_SIMD
+#define indent_learn() do { \
+    while (cur[ind_unit] == ' ') ind_unit++; \
+    ind = ind_unit; \
+} while (false)
+#define indent_open() ind += ind_unit
+#define indent_close() ind -= ind_unit
+#define skip_indent(_label) do { \
+    if (likely(indent_fits(cur, ind)) && likely(indent_match(cur, ind))) { \
+        cur += ind; \
+        goto _label; \
+    } \
+} while (false)
+#define skip_close_indent(_chr, _label) do { \
+    usize ind_close = ind - ind_unit; \
+    if (*cur == '\n' && likely(indent_fits(cur + 1, ind_close)) && \
+        indent_match(cur + 1, ind_close) && cur[1 + ind_close] == (_chr)) { \
+        cur += 1 + ind_close; \
+        goto _label; \
+    } \
+} while (false)
+#else
+#define indent_learn() do {} while (false)
+#define indent_open() do {} while (false)
+#define indent_close() do {} while (false)
+#define skip_indent(_label) do { \
+    if (false) goto _label; \
+} while (false)
+#define skip_close_indent(_chr, _label) do { \
+    if (false) goto _label; \
+} while (false)
+#endif
 
 #define val_incr() do { \
     val++; \
@@ -5956,6 +6746,10 @@ static_inline yyjson_doc *read_root_pretty(u8 *hdr, u8 *cur, u8 *eof,
 #if YYJSON_READER_DEPTH_LIMIT
     usize ctn_depth = 0; /* current array/object depth */
 #endif
+#if YYJSON_HAS_SIMD
+    usize ind_unit = 0; /* indentation width of one level */
+    usize ind; /* expected indentation inside current container */
+#endif
 
     dat_len = has_flg(STOP_WHEN_DONE) ? 256 : (usize)(eof - cur);
     hdr_len = sizeof(yyjson_doc) / sizeof(yyjson_val);
@@ -5975,11 +6769,13 @@ static_inline yyjson_doc *read_root_pretty(u8 *hdr, u8 *cur, u8 *eof,
         ctn->tag = YYJSON_TYPE_OBJ;
         ctn->uni.ofs = 0;
         if (*cur == '\n') cur++;
+        indent_learn();
         goto obj_key_begin;
     } else {
         ctn->tag = YYJSON_TYPE_ARR;
         ctn->uni.ofs = 0;
         if (*cur == '\n') cur++;
+        indent_learn();
         goto arr_val_begin;
     }
 
@@ -6003,7 +6799,11 @@ arr_begin:
     /* push the new array value as current container */
     ctn = val;
     ctn_len = 0;
-    if (*cur == '\n') cur++;
+    indent_open();
+    if (*cur == '\n') {
+        cur++;
+        skip_indent(arr_val_ready);
+    }
 
 arr_val_begin:
 #if YYJSON_IS_REAL_GCC
@@ -6017,6 +6817,7 @@ arr_val_begin:
         else break;
     })
 #endif
+arr_val_ready:
 
     if (*cur == '{') {
         cur++;
@@ -6029,7 +6830,7 @@ arr_val_begin:
     if (char_is_num(*cur)) {
         val_incr();
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto arr_val_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto arr_val_end;
         goto fail_number;
     }
     if (*cur == '"') {
@@ -6067,7 +6868,7 @@ arr_val_begin:
         goto fail_trailing_comma;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto arr_val_begin;
     }
     if (has_allow(INF_AND_NAN) &&
@@ -6092,6 +6893,7 @@ arr_val_begin:
 arr_val_end:
     if (byte_match_2(cur, ",\n")) {
         cur += 2;
+        skip_indent(arr_val_ready);
         goto arr_val_begin;
     }
     if (*cur == ',') {
@@ -6099,11 +6901,13 @@ arr_val_end:
         goto arr_val_begin;
     }
     if (*cur == ']') {
+arr_val_end_close:
         cur++;
         goto arr_end;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        skip_close_indent(']', arr_val_end_close);
+        cur = skip_spaces(cur + 1);
         goto arr_val_end;
     }
     if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
@@ -6127,6 +6931,7 @@ arr_end:
     /* pop parent as current container */
     ctn = ctn_parent;
     ctn_len = (usize)(ctn->tag >> YYJSON_TAG_BIT);
+    indent_close();
     if (*cur == '\n') cur++;
     if ((ctn->tag & YYJSON_TYPE_MASK) == YYJSON_TYPE_OBJ) {
         goto obj_val_end;
@@ -6151,7 +6956,11 @@ obj_begin:
     val->uni.ofs = (usize)((u8 *)val - (u8 *)ctn);
     ctn = val;
     ctn_len = 0;
-    if (*cur == '\n') cur++;
+    indent_open();
+    if (*cur == '\n') {
+        cur++;
+        skip_indent(obj_key_ready);
+    }
 
 obj_key_begin:
 #if YYJSON_IS_REAL_GCC
@@ -6165,6 +6974,7 @@ obj_key_begin:
         else break;
     })
 #endif
+obj_key_ready:
     if (likely(*cur == '"')) {
         val_incr();
         ctn_len++;
@@ -6179,7 +6989,7 @@ obj_key_begin:
         goto fail_trailing_comma;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_key_begin;
     }
     if (has_allow(SINGLE_QUOTED_STR) && *cur == '\'') {
@@ -6212,7 +7022,7 @@ obj_key_end:
         goto obj_val_begin;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_key_end;
     }
     if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
@@ -6231,7 +7041,7 @@ obj_val_begin:
     if (char_is_num(*cur)) {
         val++;
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto obj_val_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto obj_val_end;
         goto fail_number;
     }
     if (*cur == '{') {
@@ -6264,7 +7074,7 @@ obj_val_begin:
         goto fail_literal_null;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_val_begin;
     }
     if (has_allow(INF_AND_NAN) &&
@@ -6289,6 +7099,7 @@ obj_val_begin:
 obj_val_end:
     if (byte_match_2(cur, ",\n")) {
         cur += 2;
+        skip_indent(obj_key_ready);
         goto obj_key_begin;
     }
     if (likely(*cur == ',')) {
@@ -6296,11 +7107,13 @@ obj_val_end:
         goto obj_key_begin;
     }
     if (likely(*cur == '}')) {
+obj_val_end_close:
         cur++;
         goto obj_end;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        skip_close_indent('}', obj_val_end_close);
+        cur = skip_spaces(cur + 1);
         goto obj_val_end;
     }
     if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
@@ -6322,6 +7135,7 @@ obj_end:
     if (unlikely(ctn == ctn_parent)) goto doc_end;
     ctn = ctn_parent;
     ctn_len = (usize)(ctn->tag >> YYJSON_TAG_BIT);
+    indent_close();
     if (*cur == '\n') cur++;
     if ((ctn->tag & YYJSON_TYPE_MASK) == YYJSON_TYPE_OBJ) {
         goto obj_val_end;
@@ -6332,7 +7146,7 @@ obj_end:
 doc_end:
     /* check invalid contents after json document */
     if (unlikely(cur < eof) && !has_flg(STOP_WHEN_DONE)) {
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
             if (!skip_trivia(&cur, eof, flg) && cur == eof) {
                 goto fail_comment;
@@ -6366,11 +7180,25 @@ fail_comment:           return_err(cur, INVALID_COMMENT, MSG_COMMENT);
 fail_garbage:           return_err(cur, UNEXPECTED_CONTENT, MSG_GARBAGE);
 fail_depth:             return_err(cur, DEPTH, MSG_DEPTH);
 
+#undef skip_close_indent
+#undef skip_indent
+#undef indent_close
+#undef indent_open
+#undef indent_learn
 #undef val_incr
 #undef return_err
 }
 
 
+
+#if YYJSON_READ_WORD_SCAN
+/** Compile the usual strict compact parser with constant semantic flags. */
+static_noinline yyjson_doc *read_root_compact(u8 *hdr, u8 *cur, u8 *eof,
+                                              yyjson_alc alc,
+                                              yyjson_read_err *err) {
+    return read_root_minify(hdr, cur, eof, alc, 0, err, true);
+}
+#endif
 
 /*==============================================================================
  * MARK: - JSON Reader (Public)
@@ -6423,7 +7251,7 @@ yyjson_doc *yyjson_read_opts(char *dat, usize len,
 
     /* skip empty contents before json document */
     if (unlikely(!char_is_ctn(*cur))) {
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (unlikely(!char_is_ctn(*cur))) {
             if (has_allow(TRIVIA) && char_is_trivia(*cur)) {
                 if (!skip_trivia(&cur, eof, flg) && cur == eof) {
@@ -6441,7 +7269,18 @@ yyjson_doc *yyjson_read_opts(char *dat, usize len,
         if (char_is_space(cur[1]) && char_is_space(cur[2])) {
             doc = read_root_pretty(hdr, cur, eof, alc, flg, err);
         } else {
-            doc = read_root_minify(hdr, cur, eof, alc, flg, err);
+#if YYJSON_READ_WORD_SCAN
+            /* Use a bounded probe to keep escape-heavy input on the existing
+               path. The specialized parser still validates the whole input. */
+            if (likely(!(flg & ~YYJSON_READ_INSITU)) && eof - cur >= 128 &&
+                memchr(cur, '\\', 128) == NULL) {
+                doc = read_root_compact(hdr, cur, eof, alc, err);
+                if (doc && has_flg(INSITU)) doc->str_pool = NULL;
+            } else
+#endif
+            {
+                doc = read_root_minify(hdr, cur, eof, alc, flg, err, false);
+            }
         }
     } else {
         doc = read_root_single(hdr, cur, eof, alc, flg, err);
@@ -6648,7 +7487,7 @@ const char *yyjson_read_number(const char *dat,
 #endif
 
 #if YYJSON_DISABLE_FAST_FP_CONV
-    if (!read_num(&cur, pre, flg, val, &msg)) {
+    if (!read_num(&cur, pre, flg, val, &msg, true)) {
         if (hdr != buf) alc->free(alc->ctx, hdr);
         return_err(cur, INVALID_NUMBER, msg);
     }
@@ -6656,7 +7495,7 @@ const char *yyjson_read_number(const char *dat,
     if (yyjson_is_raw(val)) val->uni.str = dat;
     return dat + (cur - hdr);
 #else
-    if (!read_num(&cur, pre, flg, val, &msg)) {
+    if (!read_num(&cur, pre, flg, val, &msg, false)) {
         return_err(cur, INVALID_NUMBER, msg);
     }
     return (const char *)cur;
@@ -6906,7 +7745,7 @@ yyjson_doc *yyjson_incr_read(yyjson_incr_state *state, size_t len,
 doc_begin:
     /* skip empty contents before json document */
     if (unlikely(!char_is_ctn(*cur))) {
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (unlikely(cur >= end)) goto unexpected_end; /* input data is empty */
     }
 
@@ -6948,7 +7787,7 @@ doc_begin:
         goto arr_val_begin;
     }
     if (char_is_num(*cur)) {
-        if (likely(read_num(&cur, pre, flg, val, &msg))) {
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) {
             /* a root number may continue with more digits in a later chunk */
             if (unlikely(len < state->buf_len)) check_maybe_truncated_number();
             goto doc_end;
@@ -7016,7 +7855,7 @@ arr_val_continue:
     if (char_is_num(*cur)) {
         val_incr();
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto arr_val_maybe_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto arr_val_maybe_end;
         goto fail_number;
     }
     if (*cur == '"') {
@@ -7051,7 +7890,7 @@ arr_val_continue:
         goto fail_trailing_comma;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto arr_val_continue;
     }
     goto fail_character_val;
@@ -7072,7 +7911,7 @@ arr_val_end:
         goto arr_end;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto arr_val_end;
     }
     goto fail_character_arr_end;
@@ -7133,7 +7972,7 @@ obj_key_continue:
         goto fail_trailing_comma;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_key_continue;
     }
     goto fail_character_obj_key;
@@ -7145,7 +7984,7 @@ obj_key_end:
         goto obj_val_begin;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_key_end;
     }
     goto fail_character_obj_sep;
@@ -7163,7 +8002,7 @@ obj_val_continue:
     if (char_is_num(*cur)) {
         val++;
         ctn_len++;
-        if (likely(read_num(&cur, pre, flg, val, &msg))) goto obj_val_maybe_end;
+        if (likely(read_num(&cur, pre, flg, val, &msg, true))) goto obj_val_maybe_end;
         goto fail_number;
     }
     if (*cur == '{') {
@@ -7193,7 +8032,7 @@ obj_val_continue:
         goto fail_literal_null;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_val_continue;
     }
     goto fail_character_val;
@@ -7214,7 +8053,7 @@ obj_val_end:
         goto obj_end;
     }
     if (char_is_space(*cur)) {
-        while (char_is_space(*++cur));
+        cur = skip_spaces(cur + 1);
         goto obj_val_end;
     }
     goto fail_character_obj_end;
@@ -7243,7 +8082,7 @@ doc_end:
     if (unlikely(cur < end || len < state->buf_len) &&
         !has_flg(STOP_WHEN_DONE)) {
         save_incr_state(doc_end);
-        while (char_is_space(*cur)) cur++;
+        cur = skip_spaces(cur);
         if (unlikely(cur < end)) goto fail_garbage;
         /* the document is complete for the bytes seen so far, but more input
            is still pending; it may hold trailing content that has to be
@@ -8019,6 +8858,17 @@ static_inline u8 *write_inf_or_nan(u8 *buf, yyjson_write_flag flg,
     return NULL;
 }
 
+/* The shortest float and double writers are ports of xjb (see below). */
+#if YYJSON_ENDIAN == YYJSON_LITTLE_ENDIAN
+#   define YYJSON_WRITE_XJB 1
+#else
+#   define YYJSON_WRITE_XJB 0
+#endif
+
+#if YYJSON_WRITE_XJB
+static_inline u8 *write_f32_xjb(u8 *buf, u32 sig_raw, u32 exp_raw);
+#endif
+
 /**
  Write a float number (requires 40 bytes buffer).
  We follow the ECMAScript specification for printing floating-point numbers,
@@ -8027,12 +8877,15 @@ static_inline u8 *write_inf_or_nan(u8 *buf, yyjson_write_flag flg,
  2. Keep the decimal point to indicate that the number is floating-point.
  3. Remove positive sign in the exponent part.
  */
-static_noinline u8 *write_f32_raw(u8 *buf, u64 raw_f64,
-                                  yyjson_write_flag flg) {
+static_inline u8 *write_f32_raw_inline(u8 *buf, u64 raw_f64,
+                                       yyjson_write_flag flg) {
     u32 sig_bin, sig_dec, sig_raw;
-    i32 exp_bin, exp_dec, sig_len, dot_ofs;
-    u32 exp_raw, raw;
+    i32 exp_bin;
+#if !YYJSON_WRITE_XJB
+    i32 exp_dec, sig_len, dot_ofs;
     u8 *end;
+#endif
+    u32 exp_raw, raw;
     bool sign;
 
     /* cast double to float */
@@ -8058,6 +8911,22 @@ static_noinline u8 *write_f32_raw(u8 *buf, u64 raw_f64,
         return buf + 3;
     }
 
+#if YYJSON_WRITE_XJB
+    if (likely(exp_raw != 0)) {
+        sig_bin = sig_raw | ((u32)1 << F32_SIG_BITS);
+        exp_bin = (i32)exp_raw - F32_EXP_BIAS - F32_SIG_BITS;
+
+        /* fast path for small integer number without fraction */
+        if ((-F32_SIG_BITS <= exp_bin && exp_bin <= 0) &&
+            (u64_tz_bits(sig_bin) >= (u32)-exp_bin)) {
+            sig_dec = sig_bin >> -exp_bin; /* range: [1, 0xFFFFFF] */
+            buf = write_u32_len_1_to_8(sig_dec, buf);
+            byte_copy_2(buf, ".0");
+            return buf + 2;
+        }
+    }
+    return write_f32_xjb(buf, sig_raw, exp_raw);
+#else
     if (likely(exp_raw != 0)) {
         /* normal number */
         sig_bin = sig_raw | ((u32)1 << F32_SIG_BITS);
@@ -8144,7 +9013,1116 @@ static_noinline u8 *write_f32_raw(u8 *buf, u64 raw_f64,
         /* write exponent part */
         return write_f32_exp(exp_dec, end);
     }
+#endif
 }
+
+/** Write a float number (requires 40 bytes buffer). */
+static_noinline u8 *write_f32_raw(u8 *buf, u64 raw_f64,
+                                  yyjson_write_flag flg) {
+    return write_f32_raw_inline(buf, raw_f64, flg);
+}
+
+/*
+ The shortest double and float writers below are C ports of xjb64 and xjb32
+ from the xjb project (https://github.com/xjb714/xjb, src/ftoa_json.cpp),
+ Copyright 2026 xjb714 and contributors, licensed under the Apache License,
+ Version 2.0 (see LICENSE-xjb).
+ Changes from the original: written in C on top of the helpers and the
+ pow10_sig_table of this file, positive exponents written without '+', zero,
+ inf and nan left to the caller, a separate path for integral values, AVX-512
+ and NEON code paths dropped, and the float writer sharing the layout and
+ exponent tables of the double writer.
+ */
+
+#if YYJSON_WRITE_XJB
+
+/** Exponent part of a double in scientific notation, indexed by `e10 + 324`:
+    the ASCII bytes in the low bytes, the length in the highest byte, 0 for
+    the exponents written in fixed notation. (generated from xjb) */
+static const u64 xjb_f64_exp_table[633] = {
+    U64(0x05000034, 0x32332D65), U64(0x05000033, 0x32332D65),
+    U64(0x05000032, 0x32332D65), U64(0x05000031, 0x32332D65),
+    U64(0x05000030, 0x32332D65), U64(0x05000039, 0x31332D65),
+    U64(0x05000038, 0x31332D65), U64(0x05000037, 0x31332D65),
+    U64(0x05000036, 0x31332D65), U64(0x05000035, 0x31332D65),
+    U64(0x05000034, 0x31332D65), U64(0x05000033, 0x31332D65),
+    U64(0x05000032, 0x31332D65), U64(0x05000031, 0x31332D65),
+    U64(0x05000030, 0x31332D65), U64(0x05000039, 0x30332D65),
+    U64(0x05000038, 0x30332D65), U64(0x05000037, 0x30332D65),
+    U64(0x05000036, 0x30332D65), U64(0x05000035, 0x30332D65),
+    U64(0x05000034, 0x30332D65), U64(0x05000033, 0x30332D65),
+    U64(0x05000032, 0x30332D65), U64(0x05000031, 0x30332D65),
+    U64(0x05000030, 0x30332D65), U64(0x05000039, 0x39322D65),
+    U64(0x05000038, 0x39322D65), U64(0x05000037, 0x39322D65),
+    U64(0x05000036, 0x39322D65), U64(0x05000035, 0x39322D65),
+    U64(0x05000034, 0x39322D65), U64(0x05000033, 0x39322D65),
+    U64(0x05000032, 0x39322D65), U64(0x05000031, 0x39322D65),
+    U64(0x05000030, 0x39322D65), U64(0x05000039, 0x38322D65),
+    U64(0x05000038, 0x38322D65), U64(0x05000037, 0x38322D65),
+    U64(0x05000036, 0x38322D65), U64(0x05000035, 0x38322D65),
+    U64(0x05000034, 0x38322D65), U64(0x05000033, 0x38322D65),
+    U64(0x05000032, 0x38322D65), U64(0x05000031, 0x38322D65),
+    U64(0x05000030, 0x38322D65), U64(0x05000039, 0x37322D65),
+    U64(0x05000038, 0x37322D65), U64(0x05000037, 0x37322D65),
+    U64(0x05000036, 0x37322D65), U64(0x05000035, 0x37322D65),
+    U64(0x05000034, 0x37322D65), U64(0x05000033, 0x37322D65),
+    U64(0x05000032, 0x37322D65), U64(0x05000031, 0x37322D65),
+    U64(0x05000030, 0x37322D65), U64(0x05000039, 0x36322D65),
+    U64(0x05000038, 0x36322D65), U64(0x05000037, 0x36322D65),
+    U64(0x05000036, 0x36322D65), U64(0x05000035, 0x36322D65),
+    U64(0x05000034, 0x36322D65), U64(0x05000033, 0x36322D65),
+    U64(0x05000032, 0x36322D65), U64(0x05000031, 0x36322D65),
+    U64(0x05000030, 0x36322D65), U64(0x05000039, 0x35322D65),
+    U64(0x05000038, 0x35322D65), U64(0x05000037, 0x35322D65),
+    U64(0x05000036, 0x35322D65), U64(0x05000035, 0x35322D65),
+    U64(0x05000034, 0x35322D65), U64(0x05000033, 0x35322D65),
+    U64(0x05000032, 0x35322D65), U64(0x05000031, 0x35322D65),
+    U64(0x05000030, 0x35322D65), U64(0x05000039, 0x34322D65),
+    U64(0x05000038, 0x34322D65), U64(0x05000037, 0x34322D65),
+    U64(0x05000036, 0x34322D65), U64(0x05000035, 0x34322D65),
+    U64(0x05000034, 0x34322D65), U64(0x05000033, 0x34322D65),
+    U64(0x05000032, 0x34322D65), U64(0x05000031, 0x34322D65),
+    U64(0x05000030, 0x34322D65), U64(0x05000039, 0x33322D65),
+    U64(0x05000038, 0x33322D65), U64(0x05000037, 0x33322D65),
+    U64(0x05000036, 0x33322D65), U64(0x05000035, 0x33322D65),
+    U64(0x05000034, 0x33322D65), U64(0x05000033, 0x33322D65),
+    U64(0x05000032, 0x33322D65), U64(0x05000031, 0x33322D65),
+    U64(0x05000030, 0x33322D65), U64(0x05000039, 0x32322D65),
+    U64(0x05000038, 0x32322D65), U64(0x05000037, 0x32322D65),
+    U64(0x05000036, 0x32322D65), U64(0x05000035, 0x32322D65),
+    U64(0x05000034, 0x32322D65), U64(0x05000033, 0x32322D65),
+    U64(0x05000032, 0x32322D65), U64(0x05000031, 0x32322D65),
+    U64(0x05000030, 0x32322D65), U64(0x05000039, 0x31322D65),
+    U64(0x05000038, 0x31322D65), U64(0x05000037, 0x31322D65),
+    U64(0x05000036, 0x31322D65), U64(0x05000035, 0x31322D65),
+    U64(0x05000034, 0x31322D65), U64(0x05000033, 0x31322D65),
+    U64(0x05000032, 0x31322D65), U64(0x05000031, 0x31322D65),
+    U64(0x05000030, 0x31322D65), U64(0x05000039, 0x30322D65),
+    U64(0x05000038, 0x30322D65), U64(0x05000037, 0x30322D65),
+    U64(0x05000036, 0x30322D65), U64(0x05000035, 0x30322D65),
+    U64(0x05000034, 0x30322D65), U64(0x05000033, 0x30322D65),
+    U64(0x05000032, 0x30322D65), U64(0x05000031, 0x30322D65),
+    U64(0x05000030, 0x30322D65), U64(0x05000039, 0x39312D65),
+    U64(0x05000038, 0x39312D65), U64(0x05000037, 0x39312D65),
+    U64(0x05000036, 0x39312D65), U64(0x05000035, 0x39312D65),
+    U64(0x05000034, 0x39312D65), U64(0x05000033, 0x39312D65),
+    U64(0x05000032, 0x39312D65), U64(0x05000031, 0x39312D65),
+    U64(0x05000030, 0x39312D65), U64(0x05000039, 0x38312D65),
+    U64(0x05000038, 0x38312D65), U64(0x05000037, 0x38312D65),
+    U64(0x05000036, 0x38312D65), U64(0x05000035, 0x38312D65),
+    U64(0x05000034, 0x38312D65), U64(0x05000033, 0x38312D65),
+    U64(0x05000032, 0x38312D65), U64(0x05000031, 0x38312D65),
+    U64(0x05000030, 0x38312D65), U64(0x05000039, 0x37312D65),
+    U64(0x05000038, 0x37312D65), U64(0x05000037, 0x37312D65),
+    U64(0x05000036, 0x37312D65), U64(0x05000035, 0x37312D65),
+    U64(0x05000034, 0x37312D65), U64(0x05000033, 0x37312D65),
+    U64(0x05000032, 0x37312D65), U64(0x05000031, 0x37312D65),
+    U64(0x05000030, 0x37312D65), U64(0x05000039, 0x36312D65),
+    U64(0x05000038, 0x36312D65), U64(0x05000037, 0x36312D65),
+    U64(0x05000036, 0x36312D65), U64(0x05000035, 0x36312D65),
+    U64(0x05000034, 0x36312D65), U64(0x05000033, 0x36312D65),
+    U64(0x05000032, 0x36312D65), U64(0x05000031, 0x36312D65),
+    U64(0x05000030, 0x36312D65), U64(0x05000039, 0x35312D65),
+    U64(0x05000038, 0x35312D65), U64(0x05000037, 0x35312D65),
+    U64(0x05000036, 0x35312D65), U64(0x05000035, 0x35312D65),
+    U64(0x05000034, 0x35312D65), U64(0x05000033, 0x35312D65),
+    U64(0x05000032, 0x35312D65), U64(0x05000031, 0x35312D65),
+    U64(0x05000030, 0x35312D65), U64(0x05000039, 0x34312D65),
+    U64(0x05000038, 0x34312D65), U64(0x05000037, 0x34312D65),
+    U64(0x05000036, 0x34312D65), U64(0x05000035, 0x34312D65),
+    U64(0x05000034, 0x34312D65), U64(0x05000033, 0x34312D65),
+    U64(0x05000032, 0x34312D65), U64(0x05000031, 0x34312D65),
+    U64(0x05000030, 0x34312D65), U64(0x05000039, 0x33312D65),
+    U64(0x05000038, 0x33312D65), U64(0x05000037, 0x33312D65),
+    U64(0x05000036, 0x33312D65), U64(0x05000035, 0x33312D65),
+    U64(0x05000034, 0x33312D65), U64(0x05000033, 0x33312D65),
+    U64(0x05000032, 0x33312D65), U64(0x05000031, 0x33312D65),
+    U64(0x05000030, 0x33312D65), U64(0x05000039, 0x32312D65),
+    U64(0x05000038, 0x32312D65), U64(0x05000037, 0x32312D65),
+    U64(0x05000036, 0x32312D65), U64(0x05000035, 0x32312D65),
+    U64(0x05000034, 0x32312D65), U64(0x05000033, 0x32312D65),
+    U64(0x05000032, 0x32312D65), U64(0x05000031, 0x32312D65),
+    U64(0x05000030, 0x32312D65), U64(0x05000039, 0x31312D65),
+    U64(0x05000038, 0x31312D65), U64(0x05000037, 0x31312D65),
+    U64(0x05000036, 0x31312D65), U64(0x05000035, 0x31312D65),
+    U64(0x05000034, 0x31312D65), U64(0x05000033, 0x31312D65),
+    U64(0x05000032, 0x31312D65), U64(0x05000031, 0x31312D65),
+    U64(0x05000030, 0x31312D65), U64(0x05000039, 0x30312D65),
+    U64(0x05000038, 0x30312D65), U64(0x05000037, 0x30312D65),
+    U64(0x05000036, 0x30312D65), U64(0x05000035, 0x30312D65),
+    U64(0x05000034, 0x30312D65), U64(0x05000033, 0x30312D65),
+    U64(0x05000032, 0x30312D65), U64(0x05000031, 0x30312D65),
+    U64(0x05000030, 0x30312D65), U64(0x04000000, 0x39392D65),
+    U64(0x04000000, 0x38392D65), U64(0x04000000, 0x37392D65),
+    U64(0x04000000, 0x36392D65), U64(0x04000000, 0x35392D65),
+    U64(0x04000000, 0x34392D65), U64(0x04000000, 0x33392D65),
+    U64(0x04000000, 0x32392D65), U64(0x04000000, 0x31392D65),
+    U64(0x04000000, 0x30392D65), U64(0x04000000, 0x39382D65),
+    U64(0x04000000, 0x38382D65), U64(0x04000000, 0x37382D65),
+    U64(0x04000000, 0x36382D65), U64(0x04000000, 0x35382D65),
+    U64(0x04000000, 0x34382D65), U64(0x04000000, 0x33382D65),
+    U64(0x04000000, 0x32382D65), U64(0x04000000, 0x31382D65),
+    U64(0x04000000, 0x30382D65), U64(0x04000000, 0x39372D65),
+    U64(0x04000000, 0x38372D65), U64(0x04000000, 0x37372D65),
+    U64(0x04000000, 0x36372D65), U64(0x04000000, 0x35372D65),
+    U64(0x04000000, 0x34372D65), U64(0x04000000, 0x33372D65),
+    U64(0x04000000, 0x32372D65), U64(0x04000000, 0x31372D65),
+    U64(0x04000000, 0x30372D65), U64(0x04000000, 0x39362D65),
+    U64(0x04000000, 0x38362D65), U64(0x04000000, 0x37362D65),
+    U64(0x04000000, 0x36362D65), U64(0x04000000, 0x35362D65),
+    U64(0x04000000, 0x34362D65), U64(0x04000000, 0x33362D65),
+    U64(0x04000000, 0x32362D65), U64(0x04000000, 0x31362D65),
+    U64(0x04000000, 0x30362D65), U64(0x04000000, 0x39352D65),
+    U64(0x04000000, 0x38352D65), U64(0x04000000, 0x37352D65),
+    U64(0x04000000, 0x36352D65), U64(0x04000000, 0x35352D65),
+    U64(0x04000000, 0x34352D65), U64(0x04000000, 0x33352D65),
+    U64(0x04000000, 0x32352D65), U64(0x04000000, 0x31352D65),
+    U64(0x04000000, 0x30352D65), U64(0x04000000, 0x39342D65),
+    U64(0x04000000, 0x38342D65), U64(0x04000000, 0x37342D65),
+    U64(0x04000000, 0x36342D65), U64(0x04000000, 0x35342D65),
+    U64(0x04000000, 0x34342D65), U64(0x04000000, 0x33342D65),
+    U64(0x04000000, 0x32342D65), U64(0x04000000, 0x31342D65),
+    U64(0x04000000, 0x30342D65), U64(0x04000000, 0x39332D65),
+    U64(0x04000000, 0x38332D65), U64(0x04000000, 0x37332D65),
+    U64(0x04000000, 0x36332D65), U64(0x04000000, 0x35332D65),
+    U64(0x04000000, 0x34332D65), U64(0x04000000, 0x33332D65),
+    U64(0x04000000, 0x32332D65), U64(0x04000000, 0x31332D65),
+    U64(0x04000000, 0x30332D65), U64(0x04000000, 0x39322D65),
+    U64(0x04000000, 0x38322D65), U64(0x04000000, 0x37322D65),
+    U64(0x04000000, 0x36322D65), U64(0x04000000, 0x35322D65),
+    U64(0x04000000, 0x34322D65), U64(0x04000000, 0x33322D65),
+    U64(0x04000000, 0x32322D65), U64(0x04000000, 0x31322D65),
+    U64(0x04000000, 0x30322D65), U64(0x04000000, 0x39312D65),
+    U64(0x04000000, 0x38312D65), U64(0x04000000, 0x37312D65),
+    U64(0x04000000, 0x36312D65), U64(0x04000000, 0x35312D65),
+    U64(0x04000000, 0x34312D65), U64(0x04000000, 0x33312D65),
+    U64(0x04000000, 0x32312D65), U64(0x04000000, 0x31312D65),
+    U64(0x04000000, 0x30312D65), U64(0x03000000, 0x00392D65),
+    U64(0x03000000, 0x00382D65), U64(0x03000000, 0x00372D65),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x00000000, 0x00000000),
+    U64(0x00000000, 0x00000000), U64(0x03000000, 0x00313265),
+    U64(0x03000000, 0x00323265), U64(0x03000000, 0x00333265),
+    U64(0x03000000, 0x00343265), U64(0x03000000, 0x00353265),
+    U64(0x03000000, 0x00363265), U64(0x03000000, 0x00373265),
+    U64(0x03000000, 0x00383265), U64(0x03000000, 0x00393265),
+    U64(0x03000000, 0x00303365), U64(0x03000000, 0x00313365),
+    U64(0x03000000, 0x00323365), U64(0x03000000, 0x00333365),
+    U64(0x03000000, 0x00343365), U64(0x03000000, 0x00353365),
+    U64(0x03000000, 0x00363365), U64(0x03000000, 0x00373365),
+    U64(0x03000000, 0x00383365), U64(0x03000000, 0x00393365),
+    U64(0x03000000, 0x00303465), U64(0x03000000, 0x00313465),
+    U64(0x03000000, 0x00323465), U64(0x03000000, 0x00333465),
+    U64(0x03000000, 0x00343465), U64(0x03000000, 0x00353465),
+    U64(0x03000000, 0x00363465), U64(0x03000000, 0x00373465),
+    U64(0x03000000, 0x00383465), U64(0x03000000, 0x00393465),
+    U64(0x03000000, 0x00303565), U64(0x03000000, 0x00313565),
+    U64(0x03000000, 0x00323565), U64(0x03000000, 0x00333565),
+    U64(0x03000000, 0x00343565), U64(0x03000000, 0x00353565),
+    U64(0x03000000, 0x00363565), U64(0x03000000, 0x00373565),
+    U64(0x03000000, 0x00383565), U64(0x03000000, 0x00393565),
+    U64(0x03000000, 0x00303665), U64(0x03000000, 0x00313665),
+    U64(0x03000000, 0x00323665), U64(0x03000000, 0x00333665),
+    U64(0x03000000, 0x00343665), U64(0x03000000, 0x00353665),
+    U64(0x03000000, 0x00363665), U64(0x03000000, 0x00373665),
+    U64(0x03000000, 0x00383665), U64(0x03000000, 0x00393665),
+    U64(0x03000000, 0x00303765), U64(0x03000000, 0x00313765),
+    U64(0x03000000, 0x00323765), U64(0x03000000, 0x00333765),
+    U64(0x03000000, 0x00343765), U64(0x03000000, 0x00353765),
+    U64(0x03000000, 0x00363765), U64(0x03000000, 0x00373765),
+    U64(0x03000000, 0x00383765), U64(0x03000000, 0x00393765),
+    U64(0x03000000, 0x00303865), U64(0x03000000, 0x00313865),
+    U64(0x03000000, 0x00323865), U64(0x03000000, 0x00333865),
+    U64(0x03000000, 0x00343865), U64(0x03000000, 0x00353865),
+    U64(0x03000000, 0x00363865), U64(0x03000000, 0x00373865),
+    U64(0x03000000, 0x00383865), U64(0x03000000, 0x00393865),
+    U64(0x03000000, 0x00303965), U64(0x03000000, 0x00313965),
+    U64(0x03000000, 0x00323965), U64(0x03000000, 0x00333965),
+    U64(0x03000000, 0x00343965), U64(0x03000000, 0x00353965),
+    U64(0x03000000, 0x00363965), U64(0x03000000, 0x00373965),
+    U64(0x03000000, 0x00383965), U64(0x03000000, 0x00393965),
+    U64(0x04000000, 0x30303165), U64(0x04000000, 0x31303165),
+    U64(0x04000000, 0x32303165), U64(0x04000000, 0x33303165),
+    U64(0x04000000, 0x34303165), U64(0x04000000, 0x35303165),
+    U64(0x04000000, 0x36303165), U64(0x04000000, 0x37303165),
+    U64(0x04000000, 0x38303165), U64(0x04000000, 0x39303165),
+    U64(0x04000000, 0x30313165), U64(0x04000000, 0x31313165),
+    U64(0x04000000, 0x32313165), U64(0x04000000, 0x33313165),
+    U64(0x04000000, 0x34313165), U64(0x04000000, 0x35313165),
+    U64(0x04000000, 0x36313165), U64(0x04000000, 0x37313165),
+    U64(0x04000000, 0x38313165), U64(0x04000000, 0x39313165),
+    U64(0x04000000, 0x30323165), U64(0x04000000, 0x31323165),
+    U64(0x04000000, 0x32323165), U64(0x04000000, 0x33323165),
+    U64(0x04000000, 0x34323165), U64(0x04000000, 0x35323165),
+    U64(0x04000000, 0x36323165), U64(0x04000000, 0x37323165),
+    U64(0x04000000, 0x38323165), U64(0x04000000, 0x39323165),
+    U64(0x04000000, 0x30333165), U64(0x04000000, 0x31333165),
+    U64(0x04000000, 0x32333165), U64(0x04000000, 0x33333165),
+    U64(0x04000000, 0x34333165), U64(0x04000000, 0x35333165),
+    U64(0x04000000, 0x36333165), U64(0x04000000, 0x37333165),
+    U64(0x04000000, 0x38333165), U64(0x04000000, 0x39333165),
+    U64(0x04000000, 0x30343165), U64(0x04000000, 0x31343165),
+    U64(0x04000000, 0x32343165), U64(0x04000000, 0x33343165),
+    U64(0x04000000, 0x34343165), U64(0x04000000, 0x35343165),
+    U64(0x04000000, 0x36343165), U64(0x04000000, 0x37343165),
+    U64(0x04000000, 0x38343165), U64(0x04000000, 0x39343165),
+    U64(0x04000000, 0x30353165), U64(0x04000000, 0x31353165),
+    U64(0x04000000, 0x32353165), U64(0x04000000, 0x33353165),
+    U64(0x04000000, 0x34353165), U64(0x04000000, 0x35353165),
+    U64(0x04000000, 0x36353165), U64(0x04000000, 0x37353165),
+    U64(0x04000000, 0x38353165), U64(0x04000000, 0x39353165),
+    U64(0x04000000, 0x30363165), U64(0x04000000, 0x31363165),
+    U64(0x04000000, 0x32363165), U64(0x04000000, 0x33363165),
+    U64(0x04000000, 0x34363165), U64(0x04000000, 0x35363165),
+    U64(0x04000000, 0x36363165), U64(0x04000000, 0x37363165),
+    U64(0x04000000, 0x38363165), U64(0x04000000, 0x39363165),
+    U64(0x04000000, 0x30373165), U64(0x04000000, 0x31373165),
+    U64(0x04000000, 0x32373165), U64(0x04000000, 0x33373165),
+    U64(0x04000000, 0x34373165), U64(0x04000000, 0x35373165),
+    U64(0x04000000, 0x36373165), U64(0x04000000, 0x37373165),
+    U64(0x04000000, 0x38373165), U64(0x04000000, 0x39373165),
+    U64(0x04000000, 0x30383165), U64(0x04000000, 0x31383165),
+    U64(0x04000000, 0x32383165), U64(0x04000000, 0x33383165),
+    U64(0x04000000, 0x34383165), U64(0x04000000, 0x35383165),
+    U64(0x04000000, 0x36383165), U64(0x04000000, 0x37383165),
+    U64(0x04000000, 0x38383165), U64(0x04000000, 0x39383165),
+    U64(0x04000000, 0x30393165), U64(0x04000000, 0x31393165),
+    U64(0x04000000, 0x32393165), U64(0x04000000, 0x33393165),
+    U64(0x04000000, 0x34393165), U64(0x04000000, 0x35393165),
+    U64(0x04000000, 0x36393165), U64(0x04000000, 0x37393165),
+    U64(0x04000000, 0x38393165), U64(0x04000000, 0x39393165),
+    U64(0x04000000, 0x30303265), U64(0x04000000, 0x31303265),
+    U64(0x04000000, 0x32303265), U64(0x04000000, 0x33303265),
+    U64(0x04000000, 0x34303265), U64(0x04000000, 0x35303265),
+    U64(0x04000000, 0x36303265), U64(0x04000000, 0x37303265),
+    U64(0x04000000, 0x38303265), U64(0x04000000, 0x39303265),
+    U64(0x04000000, 0x30313265), U64(0x04000000, 0x31313265),
+    U64(0x04000000, 0x32313265), U64(0x04000000, 0x33313265),
+    U64(0x04000000, 0x34313265), U64(0x04000000, 0x35313265),
+    U64(0x04000000, 0x36313265), U64(0x04000000, 0x37313265),
+    U64(0x04000000, 0x38313265), U64(0x04000000, 0x39313265),
+    U64(0x04000000, 0x30323265), U64(0x04000000, 0x31323265),
+    U64(0x04000000, 0x32323265), U64(0x04000000, 0x33323265),
+    U64(0x04000000, 0x34323265), U64(0x04000000, 0x35323265),
+    U64(0x04000000, 0x36323265), U64(0x04000000, 0x37323265),
+    U64(0x04000000, 0x38323265), U64(0x04000000, 0x39323265),
+    U64(0x04000000, 0x30333265), U64(0x04000000, 0x31333265),
+    U64(0x04000000, 0x32333265), U64(0x04000000, 0x33333265),
+    U64(0x04000000, 0x34333265), U64(0x04000000, 0x35333265),
+    U64(0x04000000, 0x36333265), U64(0x04000000, 0x37333265),
+    U64(0x04000000, 0x38333265), U64(0x04000000, 0x39333265),
+    U64(0x04000000, 0x30343265), U64(0x04000000, 0x31343265),
+    U64(0x04000000, 0x32343265), U64(0x04000000, 0x33343265),
+    U64(0x04000000, 0x34343265), U64(0x04000000, 0x35343265),
+    U64(0x04000000, 0x36343265), U64(0x04000000, 0x37343265),
+    U64(0x04000000, 0x38343265), U64(0x04000000, 0x39343265),
+    U64(0x04000000, 0x30353265), U64(0x04000000, 0x31353265),
+    U64(0x04000000, 0x32353265), U64(0x04000000, 0x33353265),
+    U64(0x04000000, 0x34353265), U64(0x04000000, 0x35353265),
+    U64(0x04000000, 0x36353265), U64(0x04000000, 0x37353265),
+    U64(0x04000000, 0x38353265), U64(0x04000000, 0x39353265),
+    U64(0x04000000, 0x30363265), U64(0x04000000, 0x31363265),
+    U64(0x04000000, 0x32363265), U64(0x04000000, 0x33363265),
+    U64(0x04000000, 0x34363265), U64(0x04000000, 0x35363265),
+    U64(0x04000000, 0x36363265), U64(0x04000000, 0x37363265),
+    U64(0x04000000, 0x38363265), U64(0x04000000, 0x39363265),
+    U64(0x04000000, 0x30373265), U64(0x04000000, 0x31373265),
+    U64(0x04000000, 0x32373265), U64(0x04000000, 0x33373265),
+    U64(0x04000000, 0x34373265), U64(0x04000000, 0x35373265),
+    U64(0x04000000, 0x36373265), U64(0x04000000, 0x37373265),
+    U64(0x04000000, 0x38373265), U64(0x04000000, 0x39373265),
+    U64(0x04000000, 0x30383265), U64(0x04000000, 0x31383265),
+    U64(0x04000000, 0x32383265), U64(0x04000000, 0x33383265),
+    U64(0x04000000, 0x34383265), U64(0x04000000, 0x35383265),
+    U64(0x04000000, 0x36383265), U64(0x04000000, 0x37383265),
+    U64(0x04000000, 0x38383265), U64(0x04000000, 0x39383265),
+    U64(0x04000000, 0x30393265), U64(0x04000000, 0x31393265),
+    U64(0x04000000, 0x32393265), U64(0x04000000, 0x33393265),
+    U64(0x04000000, 0x34393265), U64(0x04000000, 0x35393265),
+    U64(0x04000000, 0x36393265), U64(0x04000000, 0x37393265),
+    U64(0x04000000, 0x38393265), U64(0x04000000, 0x39393265),
+    U64(0x04000000, 0x30303365), U64(0x04000000, 0x31303365),
+    U64(0x04000000, 0x32303365), U64(0x04000000, 0x33303365),
+    U64(0x04000000, 0x34303365), U64(0x04000000, 0x35303365),
+    U64(0x04000000, 0x36303365), U64(0x04000000, 0x37303365),
+    U64(0x04000000, 0x38303365)
+};
+
+/** Layout of a double by its decimal exponent `e10`, indexed by
+    `min(e10 + 6, 27)`: the position of the exponent part for 1 to 17
+    significant digits, then the position of the first digit, of the dot,
+    and where the digits after the dot move to. (generated from xjb) */
+static const u8 xjb_f64_layout_table[28][20] = {
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 7, 1, 1},
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 6, 1, 1},
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 5, 1, 1},
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 4, 1, 1},
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 3, 1, 1},
+    { 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17, 2, 1, 1},
+    { 3, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 1, 2},
+    { 4, 4, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 2, 3},
+    { 5, 5, 5, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 3, 4},
+    { 6, 6, 6, 6, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 4, 5},
+    { 7, 7, 7, 7, 7, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 5, 6},
+    { 8, 8, 8, 8, 8, 8, 8, 9,10,11,12,13,14,15,16,17,18, 0, 6, 7},
+    { 9, 9, 9, 9, 9, 9, 9, 9,10,11,12,13,14,15,16,17,18, 0, 7, 8},
+    {10,10,10,10,10,10,10,10,10,11,12,13,14,15,16,17,18, 0, 8, 9},
+    {11,11,11,11,11,11,11,11,11,11,12,13,14,15,16,17,18, 0, 9,10},
+    {12,12,12,12,12,12,12,12,12,12,12,13,14,15,16,17,18, 0,10,11},
+    {13,13,13,13,13,13,13,13,13,13,13,13,14,15,16,17,18, 0,11,12},
+    {14,14,14,14,14,14,14,14,14,14,14,14,14,15,16,17,18, 0,12,13},
+    {15,15,15,15,15,15,15,15,15,15,15,15,15,15,16,17,18, 0,13,14},
+    {16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,18, 0,14,15},
+    {17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,18, 0,15,16},
+    {18,18,18,18,18,18,18,18,18,18,18,18,18,18,18,18,18, 0,16,17},
+    {19,19,19,19,19,19,19,19,19,19,19,19,19,19,19,19,19, 0,17,18},
+    {20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20, 0,18,19},
+    {21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21,21, 0,19,20},
+    {22,22,22,22,22,22,22,22,22,22,22,22,22,22,22,22,22, 0,20,21},
+    {23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23,23, 0,21,22},
+    { 1, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18, 0, 1, 2}
+};
+
+/** Shift of the binary significand by its biased exponent.
+    (generated from xjb) */
+static const u8 xjb_f64_shift_table[2048] = {
+     8,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,
+     9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,
+     9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,
+     8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,
+     7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,
+     7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,
+     9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,
+     8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,
+     8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,
+     7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8,  9,  7,  8,  9,
+     6,  7,  8,  9,  7,  8,  9,  7,  8,  9,  6,  7,  8,  9,  7,  8
+};
+
+#if YYJSON_HAS_SIMD_SSE2 && (defined(__x86_64__) || defined(_M_X64))
+#   define XJB_HAS_SSE2 1
+#   if defined(__SSSE3__) || YYJSON_HAS_SIMD_AVX2
+#       include <tmmintrin.h>
+#       define XJB_HAS_SSSE3 1
+#   else
+#       define XJB_HAS_SSSE3 0
+#   endif
+#else
+#   define XJB_HAS_SSE2 0
+#   define XJB_HAS_SSSE3 0
+#endif
+#define XJB_HAS_NEON YYJSON_HAS_SIMD_NEON
+
+/** Returns `cond ? a : b`, as a conditional move on GCC for x86-64. */
+static_inline u64 xjb_select(u64 cond, u64 a, u64 b) {
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+    __asm__ volatile("test %2, %2\n\tcmovne %1, %0"
+                     : "+r"(b) : "r"(a), "r"(cond) : "cc");
+    return b;
+#else
+    return cond ? a : b;
+#endif
+}
+
+#if !XJB_HAS_SSE2
+/** Reverses the bytes of a 64-bit integer. */
+static_inline u64 xjb_byte_swap_64(u64 v) {
+#if yyjson_has_builtin(__builtin_bswap64) || yyjson_gcc_available(4, 3, 0)
+    return __builtin_bswap64(v);
+#elif defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    v = ((v & U64(0x00FF00FF, 0x00FF00FF)) << 8) |
+        ((v >> 8) & U64(0x00FF00FF, 0x00FF00FF));
+    v = ((v & U64(0x0000FFFF, 0x0000FFFF)) << 16) |
+        ((v >> 16) & U64(0x0000FFFF, 0x0000FFFF));
+    return (v << 32) | (v >> 32);
+#endif
+}
+#endif
+
+#if XJB_HAS_SSE2
+/** Returns the 16 decimal digits of `m` (in [10^15, 10^16)) as bytes from 0
+    to 9, the most significant first, and sets `mask` to the bits of the
+    non-zero ones.  The end of the number waits for the mask, so the products
+    by constants after the first one are shifts and additions, which are
+    shorter on that chain than multiplications. */
+static_inline __m128i xjb_f64_bcd(u64 m, int *mask) {
+    u64 hi, lo;
+    u32 abcdefgh, ijklmnop;
+    __m128i x, y, y_div_100, z, z_div_10, bcd_swapped, bcd;
+    u128_mul(m, U64(0xABCC7711, 0x8461CEFD), &hi, &lo);
+    abcdefgh = (u32)(hi >> (90 - 64));
+    ijklmnop = (u32)(m - (u64)abcdefgh * 100000000);
+    x = _mm_unpacklo_epi64(_mm_cvtsi32_si128((int)abcdefgh),
+                           _mm_cvtsi32_si128((int)ijklmnop));
+    y = _mm_add_epi64(x, _mm_mul_epu32(
+        _mm_set1_epi64x((i64)((U64(1, 0)) - 10000)),
+        _mm_srli_epi64(_mm_mul_epu32(x, _mm_set1_epi64x(109951163)), 40)));
+    /* z = (y << 16) - ((100 << 16) - 1) * (y / 100) */
+    y_div_100 = _mm_srli_epi32(_mm_mulhi_epi16(y, _mm_set1_epi32(10486)), 4);
+    z = _mm_sub_epi32(_mm_slli_epi32(y, 16), _mm_add_epi32(
+        _mm_add_epi32(_mm_slli_epi32(y_div_100, 22),
+                      _mm_slli_epi32(y_div_100, 21)),
+        _mm_sub_epi32(_mm_slli_epi32(y_div_100, 18), y_div_100)));
+    /* bcd_swapped = (z << 8) - 2559 * (z / 10) */
+    z_div_10 = _mm_mulhi_epu16(z, _mm_set1_epi16(0x199a));
+    bcd_swapped = _mm_sub_epi16(
+        _mm_add_epi16(_mm_slli_epi16(z, 8), z_div_10),
+        _mm_add_epi16(_mm_slli_epi16(z_div_10, 11),
+                      _mm_slli_epi16(z_div_10, 9)));
+    bcd = _mm_shuffle_epi32(bcd_swapped, _MM_SHUFFLE(2, 3, 0, 1));
+    *mask = _mm_movemask_epi8(_mm_cmpgt_epi8(bcd, _mm_setzero_si128()));
+    return bcd;
+}
+#endif
+
+#if !XJB_HAS_SSE2
+/** Splits `m` (in [10^15, 10^16)) into its 16 decimal digits as bytes from 0
+    to 9, the first 8 in `a_h` and the last 8 in `i_p`, each with the most
+    significant digit in the lowest byte, and returns the number of trailing
+    zero digits. */
+static_inline u64 xjb_f64_bcd_swar(u64 m, u64 *a_h_ptr, u64 *i_p_ptr) {
+    u64 hi, lo, abcd_efgh, ijkl_mnop, ab_cd_ef_gh, ij_kl_mn_op, a_h, i_p, tz;
+    u32 abcdefgh, ijklmnop;
+    u128_mul(m, U64(0xABCC7711, 0x8461CEFD), &hi, &lo);
+    abcdefgh = (u32)(hi >> (90 - 64));
+    ijklmnop = (u32)(m - (u64)abcdefgh * 100000000);
+    abcd_efgh = abcdefgh + (U64(1, 0) - 10000) *
+                (((u64)abcdefgh * 0x68db8bb) >> 40);
+    ijkl_mnop = ijklmnop + (U64(1, 0) - 10000) *
+                (((u64)ijklmnop * 0x68db8bb) >> 40);
+    ab_cd_ef_gh = abcd_efgh + (0x10000 - 100) *
+                  (((abcd_efgh * 0x147b) >> 19) & U64(0x7F, 0x0000007F));
+    ij_kl_mn_op = ijkl_mnop + (0x10000 - 100) *
+                  (((ijkl_mnop * 0x147b) >> 19) & U64(0x7F, 0x0000007F));
+    a_h = ab_cd_ef_gh + (0x100 - 10) *
+          (((ab_cd_ef_gh * 0x67) >> 10) & U64(0x000F000F, 0x000F000F));
+    i_p = ij_kl_mn_op + (0x100 - 10) *
+          (((ij_kl_mn_op * 0x67) >> 10) & U64(0x000F000F, 0x000F000F));
+    tz = (ijklmnop == 0) ? 64 + u64_tz_bits(a_h) : u64_tz_bits(i_p);
+    *a_h_ptr = xjb_byte_swap_64(a_h);
+    *i_p_ptr = xjb_byte_swap_64(i_p);
+    return tz / 8;
+}
+#endif
+
+#if !XJB_HAS_SSSE3 && !XJB_HAS_NEON
+/** Fills `buf[0, 32)` with '0', writes the 16 decimal digits of `m` (in
+    [10^15, 10^16)) to `dst[0, 16)`, and returns the index of the last
+    significant digit: of the 16 digits when `up_down` is set, else of the 17
+    digits including the one written by the caller. */
+static_inline u64 xjb_f64_digits(u8 *buf, u8 *dst, u64 m, u64 up_down,
+                                 u64 d17) {
+#if XJB_HAS_SSE2
+    {
+        int mask;
+        __m128i bcd = xjb_f64_bcd(m, &mask);
+        _mm_storeu_si128((__m128i *)(void *)buf, _mm_set1_epi8('0'));
+        _mm_storeu_si128((__m128i *)(void *)(buf + 16), _mm_set1_epi8('0'));
+        _mm_storeu_si128((__m128i *)(void *)dst,
+                         _mm_add_epi8(bcd, _mm_set1_epi8('0')));
+        return xjb_select(up_down, 15 + 48 - u64_lz_bits((u64)(u32)mask),
+                          15 + d17);
+    }
+#else
+    {
+        const u64 zero = U64(0x30303030, 0x30303030);
+        u64 a_h, i_p, tz;
+        tz = xjb_f64_bcd_swar(m, &a_h, &i_p);
+        a_h |= zero;
+        i_p |= zero;
+        memcpy(buf, &zero, 8);
+        memcpy(buf + 8, &zero, 8);
+        memcpy(buf + 16, &zero, 8);
+        memcpy(buf + 24, &zero, 8);
+        memcpy(dst, &a_h, 8);
+        memcpy(dst + 8, &i_p, 8);
+        return xjb_select(up_down, 15 - tz, 15 + d17);
+    }
+#endif
+}
+#endif
+
+#if XJB_HAS_SSSE3 || XJB_HAS_NEON
+/** For each row of `xjb_f64_layout_table`, the shuffles that build the first
+    32 characters from the digits: for each half, the index of the digit in
+    the source vector (0x80 for none), then the character added to it ('0',
+    or '.' for the dot).  The source vector of the first half is the first 16
+    digits, that of the second half the 9 digits from the 9th. */
+static const u8 xjb_f64_shuffle_table[28][4][16] = {
+    {{0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x80,0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x80,0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x03,0x04,0x05,0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x80,0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x04,0x05,0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x80,0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x05,0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x80,0x80,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x06,0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x80,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x80,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x80,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x80,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x80,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x80,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x80,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x80,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x80,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x80,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x80,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x80,0x0C,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x80,0x0D,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x80,0x0E},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x2E},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x80,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}},
+    {{0x00,0x80,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E},
+     {0x30,0x2E,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30},
+     {0x07,0x08,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80,0x80},
+     {0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30,0x30}}
+};
+#endif
+
+#if XJB_HAS_SSSE3
+/** Writes the first 32 characters of the layout `ofs` to `buf`: the 16
+    decimal digits of `m` (in [10^15, 10^16)), followed by the digit `c` if
+    `d17`, else with `c` in place of the last one, which is 0, and the dot
+    and the zeros around them.  Returns the index of the last significant
+    digit: of the 16 digits when `up_down` is set, else of the 17 digits
+    including `c`.  The dot is inserted in registers, as the copy of the
+    stored digits after it would wait for the stores to complete. */
+static_inline u64 xjb_f64_write_digits(u8 *buf, u64 m, u64 c, u64 up_down,
+                                       u64 d17, u64 ofs) {
+    const __m128i *tab =
+        (const __m128i *)(const void *)xjb_f64_shuffle_table[ofs];
+    int mask;
+    __m128i bcd = xjb_f64_bcd(m, &mask), hi;
+    bcd = _mm_or_si128(bcd, _mm_slli_si128(
+        _mm_cvtsi32_si128((int)xjb_select(d17, 0, c)), 15));
+    hi = _mm_alignr_epi8(_mm_cvtsi32_si128((int)xjb_select(d17, c, 0)), bcd, 8);
+    _mm_storeu_si128((__m128i *)(void *)buf,
+                     _mm_add_epi8(_mm_shuffle_epi8(bcd, _mm_loadu_si128(tab)),
+                                  _mm_loadu_si128(tab + 1)));
+    _mm_storeu_si128((__m128i *)(void *)(buf + 16),
+                     _mm_add_epi8(_mm_shuffle_epi8(hi, _mm_loadu_si128(tab + 2)),
+                                  _mm_loadu_si128(tab + 3)));
+    return xjb_select(up_down, 15 + 48 - u64_lz_bits((u64)(u32)mask),
+                      15 + d17);
+}
+#elif XJB_HAS_NEON
+/** The NEON variant of the SSSE3 function above. A table lookup with an index
+    of 0x80 yields zero, as the shuffle does, so the tables are shared. */
+static_inline u64 xjb_f64_write_digits(u8 *buf, u64 m, u64 c, u64 up_down,
+                                       u64 d17, u64 ofs) {
+    const u8 *tab = xjb_f64_shuffle_table[ofs][0];
+    u64 a_h, i_p, tz;
+    uint8x16_t bcd, hi;
+    tz = xjb_f64_bcd_swar(m, &a_h, &i_p);
+    i_p |= xjb_select(d17, 0, c) << 56;
+    bcd = vcombine_u8(vcreate_u8(a_h), vcreate_u8(i_p));
+    hi = vcombine_u8(vcreate_u8(i_p), vcreate_u8(xjb_select(d17, c, 0)));
+    vst1q_u8(buf, vaddq_u8(vqtbl1q_u8(bcd, vld1q_u8(tab)),
+                           vld1q_u8(tab + 16)));
+    vst1q_u8(buf + 16, vaddq_u8(vqtbl1q_u8(hi, vld1q_u8(tab + 32)),
+                                vld1q_u8(tab + 48)));
+    return xjb_select(up_down, 15 - tz, 15 + d17);
+}
+#endif
+
+/** Write an integral double number below 2^53 as `<digits>.0`. */
+static_noinline u8 *write_f64_int_xjb(u8 *buf, u64 val) {
+    buf = write_u64_len_1_to_16(val, buf);
+    byte_copy_2(buf, ".0");
+    return buf + 2;
+}
+
+/** Writes a finite, non-zero double without its sign, shortest and in the
+    format of `write_f64_raw` (requires 40 bytes buffer). */
+static_inline u8 *write_f64_xjb(u8 *buf, u64 sig_raw, u32 exp_raw) {
+    u64 c, cb, p10_hi, p10_lo, hi64, lo64, dot_one, half_ulp, up, down;
+    u64 m_up, up_down, one, d17, mr, len, ofs, exp_pos;
+    u64 exp_res;
+    i64 q, k, e10, get_e10;
+    u8 *dst;
+
+    q = (i64)exp_raw - 1075;
+    c = sig_raw | ((u64)1 << F64_SIG_BITS);
+    if (unlikely(exp_raw == 0)) {
+        if (sig_raw == 1) {
+            byte_copy_8(buf, "5e-324\0");
+            return buf + 6;
+        }
+        c = sig_raw;
+        q = 1 - 1075;
+    }
+    k = ((i64)exp_raw - 1075) * 78913 >> 18;
+    get_e10 = -1 - k;
+    {
+        /* xjb rounds the inexact powers of 10 up */
+        const u64 *p10 = pow10_sig_table +
+                         (get_e10 - POW10_SIG_TABLE_MIN_EXP) * 2;
+        p10_hi = p10[0];
+        p10_lo = p10[1] + ((u64)get_e10 > POW10_SIG_TABLE_MAX_EXACT_EXP);
+    }
+    cb = c << xjb_f64_shift_table[exp_raw];
+    {
+        u64 lh, ll;
+        u128_mul(p10_lo, cb, &lh, &ll);
+        u128_mul_add(p10_hi, cb, lh, &hi64, &lo64);
+    }
+    dot_one = (hi64 << (64 - 9)) | (lo64 >> 9);
+    half_ulp = (p10_hi >> ((1 + 9) - xjb_f64_shift_table[exp_raw])) +
+               ((c + 1) & 1);
+    up = half_ulp > ~(u64)0 - dot_one;
+    down = half_ulp > dot_one;
+    m_up = (hi64 >> 9) + up;
+    up_down = up + down;
+    {
+        u64 h, l;
+        u128_mul_add(dot_one, 10, ((u64)1 << 63) + 6, &h, &l);
+        one = h;
+    }
+    if (unlikely(sig_raw == 0)) {
+        /* irregular spacing: the significand is a power of 2 */
+        i64 h;
+        u64 p;
+        k = (q * 315653 - 131072) >> 20;
+        h = q + ((k * -217707 - 217707) >> 16);
+        pow10_table_get_sig((i32)(-1 - k), &p, &p10_lo);
+        half_ulp = p >> (-h);
+        dot_one = p << (53 + h);
+        up = half_ulp > ~(u64)0 - dot_one;
+        down = (half_ulp >> 1) > dot_one;
+        m_up = (p >> (11 - h)) + up;
+        up_down = up + down;
+        one = ((dot_one >> (53 + h)) * 5 + ((u64)1 << (9 - h))) >> (10 - h);
+        if ((((dot_one >> 54) * 5) & ((1 << 9) - 1)) > ((half_ulp >> 55) * 5))
+            one = (((dot_one >> 54) * 5) >> 9) + 1;
+    }
+    if (unlikely(dot_one == ((u64)1 << 62))) one = 2; /* ties to even */
+
+    d17 = m_up > U64(0x00038D7E, 0xA4C67FFF); /* 1e15 - 1 */
+    mr = d17 ? m_up : m_up * 10;
+    e10 = k + (15 + (i64)d17);
+    ofs = (u64)(e10 + 6) < 27 ? (u64)(e10 + 6) : 27;
+    dst = buf + xjb_f64_layout_table[ofs][17 + 0];
+#if XJB_HAS_SSSE3 || XJB_HAS_NEON
+    len = xjb_f64_write_digits(buf, mr, xjb_select(up_down, 0, one), up_down,
+                               d17, ofs);
+#else
+    {
+        const u64 zero8 = U64(0x30303030, 0x30303030);
+        u64 dot_pos = xjb_f64_layout_table[ofs][17 + 1];
+        u64 move_pos = xjb_f64_layout_table[ofs][17 + 2];
+        len = xjb_f64_digits(buf, dst, mr, up_down, d17);
+        one = xjb_select(up_down, zero8, one | zero8);
+        one |= 0x30303030;
+        memcpy(dst + 15 + d17, &one, 8);
+        byte_move_16(dst + move_pos, dst + dot_pos);
+        buf[dot_pos] = '.';
+    }
+#endif
+    exp_pos = xjb_f64_layout_table[ofs][len];
+    if (unlikely(m_up < U64(0x00005AF3, 0x107A4000))) { /* 1e14 */
+        /* subnormal with fewer digits, e.g. 1e-323 */
+        u64 lz = 0;
+        while (dst[2 + lz] == '0') lz++;
+        lz += 2;
+        e10 -= (i64)lz - 1;
+        dst[0] = dst[lz];
+        byte_move_16(dst + 2, dst + lz + 1);
+        exp_pos = exp_pos - lz + (exp_pos - lz != 1);
+    }
+    exp_res = xjb_f64_exp_table[e10 + 324];
+    memcpy(dst + exp_pos, &exp_res, 8);
+    /* The end waits for the digits, so add their length last, after the
+       length of the exponent; GCC would otherwise add it first. */
+    buf = dst + (exp_res >> 56);
+#if defined(__GNUC__) && !defined(__clang__)
+    __asm__("" : "+r"(buf));
+#endif
+    return buf + exp_pos;
+}
+
+/** The 64 most significant bits of 10^(-1-k) for a float, indexed by
+    `45 + k`, rounded up unless exact. (generated from xjb) */
+static const u64 xjb_f32_pow10_table[77] = {
+    U64(0x8F7E32CE, 0x7BEA5C70), U64(0xE596B7B0, 0xC643C71A),
+    U64(0xB7ABC627, 0x050305AE), U64(0x92EFD1B8, 0xD0CF37BF),
+    U64(0xEB194F8E, 0x1AE525FE), U64(0xBC143FA4, 0xE250EB32),
+    U64(0x96769950, 0xB50D88F5), U64(0xF0BDC21A, 0xBB48DB21),
+    U64(0xC097CE7B, 0xC90715B4), U64(0x9A130B96, 0x3A6C115D),
+    U64(0xF684DF56, 0xC3E01BC7), U64(0xC5371912, 0x364CE306),
+    U64(0x9DC5ADA8, 0x2B70B59E), U64(0xFC6F7C40, 0x45812297),
+    U64(0xC9F2C9CD, 0x04674EDF), U64(0xA18F07D7, 0x36B90BE6),
+    U64(0x813F3978, 0xF8940985), U64(0xCECB8F27, 0xF4200F3A),
+    U64(0xA56FA5B9, 0x9019A5C8), U64(0x84595161, 0x401484A0),
+    U64(0xD3C21BCE, 0xCCEDA100), U64(0xA968163F, 0x0A57B400),
+    U64(0x87867832, 0x6EAC9000), U64(0xD8D726B7, 0x177A8000),
+    U64(0xAD78EBC5, 0xAC620000), U64(0x8AC72304, 0x89E80000),
+    U64(0xDE0B6B3A, 0x76400000), U64(0xB1A2BC2E, 0xC5000000),
+    U64(0x8E1BC9BF, 0x04000000), U64(0xE35FA931, 0xA0000000),
+    U64(0xB5E620F4, 0x80000000), U64(0x9184E72A, 0x00000000),
+    U64(0xE8D4A510, 0x00000000), U64(0xBA43B740, 0x00000000),
+    U64(0x9502F900, 0x00000000), U64(0xEE6B2800, 0x00000000),
+    U64(0xBEBC2000, 0x00000000), U64(0x98968000, 0x00000000),
+    U64(0xF4240000, 0x00000000), U64(0xC3500000, 0x00000000),
+    U64(0x9C400000, 0x00000000), U64(0xFA000000, 0x00000000),
+    U64(0xC8000000, 0x00000000), U64(0xA0000000, 0x00000000),
+    U64(0x80000000, 0x00000000), U64(0xCCCCCCCC, 0xCCCCCCCD),
+    U64(0xA3D70A3D, 0x70A3D70B), U64(0x83126E97, 0x8D4FDF3C),
+    U64(0xD1B71758, 0xE219652C), U64(0xA7C5AC47, 0x1B478424),
+    U64(0x8637BD05, 0xAF6C69B6), U64(0xD6BF94D5, 0xE57A42BD),
+    U64(0xABCC7711, 0x8461CEFD), U64(0x89705F41, 0x36B4A598),
+    U64(0xDBE6FECE, 0xBDEDD5BF), U64(0xAFEBFF0B, 0xCB24AAFF),
+    U64(0x8CBCCC09, 0x6F5088CC), U64(0xE12E1342, 0x4BB40E14),
+    U64(0xB424DC35, 0x095CD810), U64(0x901D7CF7, 0x3AB0ACDA),
+    U64(0xE69594BE, 0xC44DE15C), U64(0xB877AA32, 0x36A4B44A),
+    U64(0x9392EE8E, 0x921D5D08), U64(0xEC1E4A7D, 0xB69561A6),
+    U64(0xBCE50864, 0x92111AEB), U64(0x971DA050, 0x74DA7BEF),
+    U64(0xF1C90080, 0xBAF72CB2), U64(0xC16D9A00, 0x95928A28),
+    U64(0x9ABE14CD, 0x44753B53), U64(0xF79687AE, 0xD3EEC552),
+    U64(0xC6120625, 0x76589DDB), U64(0x9E74D1B7, 0x91E07E49),
+    U64(0xFD87B5F2, 0x8300CA0E), U64(0xCAD2F7F5, 0x359A3B3F),
+    U64(0xA2425FF7, 0x5E14FC32), U64(0x81CEB32C, 0x4B43FCF5),
+    U64(0xCFB11EAD, 0x453994BB)
+};
+
+/** Shift of the binary significand of a float by its biased exponent.
+    (generated from xjb) */
+static const u8 xjb_f32_shift_table[256] = {
+    34, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34,
+    35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34,
+    35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36,
+    34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36,
+    34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35,
+    36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35,
+    36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34,
+    35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33,
+    34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36,
+    34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36,
+    33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35,
+    36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34,
+    35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34,
+    35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35, 36,
+    34, 35, 36, 34, 35, 36, 33, 34, 35, 36, 34, 35, 36, 34, 35, 36,
+    33, 34, 35, 36, 34, 35, 36, 34, 35, 36, 34, 35, 36, 33, 34, 35
+};
+
+/** Returns the 8 decimal digits of `m` (below 10^8) as bytes from 0 to 9,
+    the most significant first. */
+static_inline u64 xjb_f32_bcd(u32 m) {
+    /* abcd in the low half, efgh in the high half */
+    u64 merge = ((u64)m << 32) +
+                ((u64)1 - ((u64)10000 << 32)) * (((u64)m * 109951163) >> 40);
+#if XJB_HAS_SSE2
+    __m128i y = _mm_cvtsi64_si128((i64)merge), y_div_100, z, z_div_10, bcd;
+    /* z = (y << 16) - ((100 << 16) - 1) * (y / 100) */
+    y_div_100 = _mm_srli_epi32(_mm_mulhi_epi16(y, _mm_set1_epi32(10486)), 4);
+    z = _mm_sub_epi32(_mm_slli_epi32(y, 16), _mm_add_epi32(
+        _mm_add_epi32(_mm_slli_epi32(y_div_100, 22),
+                      _mm_slli_epi32(y_div_100, 21)),
+        _mm_sub_epi32(_mm_slli_epi32(y_div_100, 18), y_div_100)));
+    /* bcd = (z << 8) - 2559 * (z / 10) */
+    z_div_10 = _mm_mulhi_epu16(z, _mm_set1_epi16(0x199a));
+    bcd = _mm_sub_epi16(
+        _mm_add_epi16(_mm_slli_epi16(z, 8), z_div_10),
+        _mm_add_epi16(_mm_slli_epi16(z_div_10, 11),
+                      _mm_slli_epi16(z_div_10, 9)));
+    return (u64)_mm_cvtsi128_si64(bcd);
+#else
+    u64 ab_cd = (merge << 16) + ((u64)1 - ((u64)100 << 16)) *
+                (((merge * 10486) >> 20) & U64(0x7F, 0x0000007F));
+    return (ab_cd << 8) + ((u64)1 - ((u64)10 << 8)) *
+           (((ab_cd * 103) >> 10) & U64(0x000F000F, 0x000F000F));
+#endif
+}
+
+/** Writes a finite, non-zero float without its sign, shortest and in the
+    format of `write_f32_raw` (requires 40 bytes buffer). */
+static_inline u8 *write_f32_xjb(u8 *buf, u32 sig_raw, u32 exp_raw) {
+    const u64 zero8 = U64(0x30303030, 0x30303030);
+    u64 sig_bin, cb, p10, hi64, lo64, half_ulp, dot_one, bcd, ascii, exp_res;
+    u64 m_up, up_down, one, lz, tz, len, ofs, dot_pos, move_pos, exp_pos;
+    u32 shift;
+    i64 exp_bin, k, e10;
+    u8 *dst;
+
+    sig_bin = sig_raw | ((u32)1 << F32_SIG_BITS);
+    exp_bin = (i64)exp_raw - 150;
+    if (unlikely(exp_raw == 0)) {
+        sig_bin = sig_raw;
+        exp_bin = 1 - 150;
+    }
+    shift = xjb_f32_shift_table[exp_raw];
+    k = (exp_bin * 1233) >> 12;
+    if (unlikely(sig_raw == 0)) {
+        /* irregular spacing: the significand is a power of 2 */
+        k = (exp_bin * 1233 - 512) >> 12;
+        shift = (u32)(37 + exp_bin + ((k * -1701 - 1701) >> 9));
+    }
+    p10 = xjb_f32_pow10_table[45 + k];
+    cb = sig_bin << shift;
+    u128_mul(cb, p10, &hi64, &lo64);
+    half_ulp = (p10 >> (65 - shift)) + ((sig_raw + 1) & 1);
+    dot_one = hi64 & (((u64)1 << 36) - 1);
+    m_up = (u32)((hi64 + half_ulp) >> 36);
+    up_down = m_up > (u32)((hi64 - half_ulp) >> 36);
+    /* the next digit, rounded, plus '0' */
+    one = (dot_one * 5 + (((u64)'0' << 35) + ((u64)1 << 34) - 7) +
+           (dot_one >> 32)) >> 35;
+    if (unlikely(sig_raw == 0)) {
+        if (exp_bin == 31 - 150 || exp_bin == 214 - 150 ||
+            exp_bin == 217 - 150) {
+            ++one;
+        }
+        up_down = m_up > (u32)((hi64 - (half_ulp >> 1)) >> 36);
+    }
+    one = xjb_select(up_down, '0', one);
+    lz = (u64)(m_up < 10000000) + (u64)(m_up < 1000000);
+    memset(buf, '0', 24);
+    bcd = xjb_f32_bcd((u32)m_up);
+    /* m_up is not 0 when up_down is set, and tz is used only then */
+    tz = u64_lz_bits(bcd | 1) >> 3;
+    ascii = (bcd >> (lz * 8)) | zero8;
+    len = xjb_select(up_down, (7 - lz) - tz, 8 - lz);
+    e10 = k + 8 - (i64)lz;
+    ofs = (u64)(e10 + 6) < 27 ? (u64)(e10 + 6) : 27;
+    dst = buf + xjb_f64_layout_table[ofs][17 + 0];
+    dot_pos = xjb_f64_layout_table[ofs][17 + 1];
+    move_pos = xjb_f64_layout_table[ofs][17 + 2];
+    memcpy(dst, &ascii, 8);
+    dst[8 - lz] = (u8)one;
+    byte_move_8(dst + move_pos, dst + dot_pos);
+    buf[dot_pos] = '.';
+    exp_pos = xjb_f64_layout_table[ofs][len];
+    if (unlikely(m_up < 100000)) {
+        /* subnormal with fewer digits, e.g. 1e-45 */
+        u64 u, lz2;
+        memcpy(&u, dst + 2, 8);
+        lz2 = u64_tz_bits(u & U64(0x0F0F0F0F, 0x0F0F0F0F)) / 8 + 2;
+        e10 -= (i64)lz2 - 1;
+        dst[0] = dst[lz2];
+        byte_move_8(dst + 2, dst + lz2 + 1);
+        exp_pos = exp_pos - lz2 + (exp_pos - lz2 != 1);
+    }
+    exp_res = xjb_f64_exp_table[e10 + 324];
+    memcpy(dst + exp_pos, &exp_res, 8);
+    return dst + exp_pos + (exp_res >> 56);
+}
+
+#endif /* YYJSON_WRITE_XJB */
 
 /**
  Write a double number (requires 40 bytes buffer).
@@ -8154,7 +10132,8 @@ static_noinline u8 *write_f32_raw(u8 *buf, u64 raw_f64,
  2. Keep the decimal point to indicate that the number is floating-point.
  3. Remove positive sign in the exponent part.
  */
-static_noinline u8 *write_f64_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
+static_inline u8 *write_f64_raw_inline(u8 *buf, u64 raw,
+                                       yyjson_write_flag flg) {
     u64 sig_bin, sig_dec, sig_raw;
     i32 exp_bin, exp_dec, sig_len, dot_ofs;
     u32 exp_raw;
@@ -8181,6 +10160,17 @@ static_noinline u8 *write_f64_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
         return buf + 3;
     }
 
+#if YYJSON_WRITE_XJB
+    {
+        /* fast path for small integer number without fraction */
+        u32 shr = (u32)(F64_EXP_BIAS + F64_SIG_BITS) - (u32)exp_raw;
+        sig_bin = sig_raw | ((u64)1 << F64_SIG_BITS);
+        if (shr - 1 < F64_SIG_BITS && !(sig_bin << (64 - shr))) {
+            return write_f64_int_xjb(buf, sig_bin >> shr);
+        }
+    }
+    return write_f64_xjb(buf, sig_raw, exp_raw);
+#else
     if (likely(exp_raw != 0)) {
         /* normal number */
         sig_bin = sig_raw | ((u64)1 << F64_SIG_BITS);
@@ -8267,6 +10257,12 @@ static_noinline u8 *write_f64_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
         /* write exponent part */
         return write_f64_exp(exp_dec, end);
     }
+#endif
+}
+
+/** Write a double number (requires 40 bytes buffer). */
+static_noinline u8 *write_f64_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
+    return write_f64_raw_inline(buf, raw, flg);
 }
 
 /**
@@ -8509,6 +10505,12 @@ static_noinline u8 *write_f64_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
 }
 
 /** Write a double number (requires 40 bytes buffer). */
+static_inline u8 *write_f64_raw_inline(u8 *buf, u64 raw,
+                                       yyjson_write_flag flg) {
+    return write_f64_raw(buf, raw, flg);
+}
+
+/** Write a double number (requires 40 bytes buffer). */
 static_noinline u8 *write_f32_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
 #if defined(FLT_DECIMAL_DIG) && FLT_DECIMAL_DIG < F32_DEC_DIG
     int dig = FLT_DECIMAL_DIG;
@@ -8518,6 +10520,12 @@ static_noinline u8 *write_f32_raw(u8 *buf, u64 raw, yyjson_write_flag flg) {
     f64 val = (f64)f64_to_f32(f64_from_bits(raw));
     int len = snprintf_num(buf, FP_BUF_LEN, "%.*g", dig, val);
     return write_fp_reformat(buf, len, flg, false);
+}
+
+/** Write a float number (requires 40 bytes buffer). */
+static_inline u8 *write_f32_raw_inline(u8 *buf, u64 raw,
+                                       yyjson_write_flag flg) {
+    return write_f32_raw(buf, raw, flg);
 }
 
 /** Write a double number (requires 40 bytes buffer). */
@@ -8590,13 +10598,14 @@ char *yyjson_write_number(const yyjson_val *val, char *buf) {
             u32 fmt = (u32)(val->tag >> 32);
             u32 flg = YYJSON_WRITE_ALLOW_INF_AND_NAN;
             if (likely(!(fmt >> (32 - YYJSON_WRITE_FP_FLAG_BITS)))) {
-                buf = (char *)write_f64_raw((u8 *)buf, raw, flg);
+                buf = (char *)write_f64_raw_inline((u8 *)buf, raw, flg);
             } else if (fmt >> (32 - YYJSON_WRITE_FP_PREC_BITS)) {
                 u32 prec = fmt >> (32 - YYJSON_WRITE_FP_PREC_BITS);
                 buf = (char *)write_f64_raw_fixed((u8 *)buf, raw, flg, prec);
             } else {
                 if (fmt & YYJSON_WRITE_FP_TO_FLOAT) {
-                    buf = (char *)write_f32_raw((u8 *)buf, raw, flg);
+                    buf = (char *)write_f32_raw_inline((u8 *)buf, raw,
+                                                       flg);
                 } else {
                     buf = (char *)write_f64_raw((u8 *)buf, raw, flg);
                 }
@@ -8626,6 +10635,10 @@ typedef u8 char_enc_type;
 #define CHAR_ENC_ESC_3  7 /* 3-byte UTF-8, escaped as '\uXXXX'. */
 #define CHAR_ENC_CPY_4  8 /* 4-byte UTF-8, copy. */
 #define CHAR_ENC_ESC_4  9 /* 4-byte UTF-8, escaped as '\uXXXX\uXXXX'. */
+
+/* The SIMD stop set of the string writer must match the non-zero entries of
+   these tables, or it would copy a byte through unescaped. See
+   enc_copy_chunks(). */
 
 /** Character encode type table: don't escape unicode, don't escape '/'.
     (generated with misc/make_tables.c) */
@@ -8958,38 +10971,236 @@ static_inline u8 *write_raw(u8 *cur, const u8 *raw, usize raw_len) {
  @return The buffer cursor after string.
  */
 static_inline u8 *write_str_noesc(u8 *cur, const u8 *str, usize str_len) {
+    /*
+     The tail is copied as two overlapping blocks instead of a loop, so that a
+     short string such as an object key takes a few branches. A byte loop here
+     is vectorized by Clang, which puts several runtime checks in front of it.
+     Strings of 1 to 3 bytes, the most common keys, take three byte copies
+     that overlap as needed, without a branch on the length.
+     */
+    u8 *end = cur + 1 + str_len;
     *cur++ = '"';
-    while (str_len >= 16) {
-        byte_copy_16(cur, str);
-        cur += 16;
-        str += 16;
-        str_len -= 16;
-    }
-    while (str_len >= 4) {
+    if (str_len < 4) {
+        if (str_len) {
+            usize mid = str_len >> 1;
+            cur[0] = str[0];
+            cur[mid] = str[mid];
+            cur[str_len - 1] = str[str_len - 1];
+        }
+    } else if (str_len < 8) {
         byte_copy_4(cur, str);
-        cur += 4;
-        str += 4;
-        str_len -= 4;
+        byte_copy_4(end - 4, str + str_len - 4);
+    } else if (str_len < 16) {
+        byte_copy_8(cur, str);
+        byte_copy_8(end - 8, str + str_len - 8);
+    } else {
+        const u8 *src_end = str + str_len;
+        while (str_len > 16) {
+            byte_copy_16(cur, str);
+            cur += 16;
+            str += 16;
+            str_len -= 16;
+        }
+        byte_copy_16(end - 16, src_end - 16);
     }
-    while (str_len) {
-        *cur++ = *str++;
-        str_len -= 1;
-    }
-    *cur++ = '"';
-    return cur;
+    *end++ = '"';
+    return end;
 }
+
+#if YYJSON_HAS_SIMD
+
+/** A pair of read/write positions used by the string writer. */
+typedef struct { const u8 *src; u8 *dst; } enc_pos_pair;
+
+/** SIMD chunk size used by the string writer. */
+#if YYJSON_HAS_SIMD_AVX2
+#   define ENC_CHUNK_SIZE 32
+#else
+#   define ENC_CHUNK_SIZE 16
+#endif
+
+/**
+ Returns a bitmask of bytes that end a copyable ASCII run in the string writer:
+ a control character, a non-ASCII byte, the quote, the backslash, and the slash
+ if it is escaped. This is exactly the set of bytes with a non-zero entry in
+ `enc_table`, for all four tables: they differ only in the slash entry and in
+ the encode type (not the zero/non-zero state) of the non-ASCII bytes.
+ Bytes >= 0x80 are negative as signed, so a single signed compare covers both
+ control characters and non-ASCII bytes. The SSE2 variant takes the slash as
+ an argument and is given the quote instead when slashes are not escaped, so
+ that one compare serves both cases without a second copy of the loop.
+ */
+#if YYJSON_HAS_SIMD_AVX2
+/** Returns the shuffle table used by enc_stop_mask_avx2(). */
+static_inline __m256i enc_stop_table_avx2(bool esc_slash) {
+    /*
+     The quote, the backslash and the slash are matched with a byte shuffle
+     instead of three compares: indexing the table with a byte yields that byte
+     again only for 0x22, 0x5C and 0x2F, since every other entry has a
+     different low nibble. The zero entries can only match a null byte, which
+     stops the run anyway, and a byte >= 0x80 shuffles in a zero and is caught
+     by the signed compare. See also str_stop_mask_avx2().
+
+     The two variants are kept as constant data and selected with an index, so
+     that setting the table up costs a single load instead of the instruction
+     sequence a vector built from a runtime value would need.
+     */
+    static const u8 tables[2][32] = {
+        { 0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, 0,
+          0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, 0 },
+        { 0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, '/',
+          0, 0, '"', 0, 0, 0, 0, 0, 0, 0, 0, 0, '\\', 0, 0, '/' }
+    };
+    return _mm256_loadu_si256(
+        (const __m256i *)(const void *)tables[esc_slash]);
+}
+
+static_inline u32 enc_stop_mask_avx2(__m256i chunk, __m256i table) {
+    __m256i limit = _mm256_set1_epi8(0x20);
+    __m256i esc_char = _mm256_cmpeq_epi8(chunk,
+                                         _mm256_shuffle_epi8(table, chunk));
+    __m256i ctrl_or_non_ascii = _mm256_cmpgt_epi8(limit, chunk);
+    return (u32)_mm256_movemask_epi8(
+        _mm256_or_si256(esc_char, ctrl_or_non_ascii));
+}
+#elif YYJSON_HAS_SIMD_SSE2
+static_inline u32 enc_stop_mask_sse2(__m128i chunk, __m128i extra) {
+    __m128i quote = _mm_set1_epi8('"');
+    __m128i slash = _mm_set1_epi8('\\');
+    __m128i limit = _mm_set1_epi8(0x20);
+    __m128i quote_mask = _mm_cmpeq_epi8(chunk, quote);
+    __m128i slash_mask = _mm_cmpeq_epi8(chunk, slash);
+    __m128i extra_mask = _mm_cmpeq_epi8(chunk, extra);
+    __m128i ctrl_or_non_ascii = _mm_cmplt_epi8(chunk, limit);
+    return (u32)_mm_movemask_epi8(_mm_or_si128(
+        _mm_or_si128(quote_mask, slash_mask),
+        _mm_or_si128(extra_mask, ctrl_or_non_ascii)));
+}
+#else
+/** Returns 0xFF in each byte that ends a copyable ASCII run. `extra` is the
+    slash, or the quote when slashes are not escaped, as in the SSE2 variant. */
+static_inline uint8x16_t enc_stop_vec_neon(uint8x16_t chunk,
+                                           uint8x16_t extra) {
+    uint8x16_t quote = vceqq_u8(chunk, vdupq_n_u8('"'));
+    uint8x16_t slash = vceqq_u8(chunk, vdupq_n_u8('\\'));
+    uint8x16_t extra_mask = vceqq_u8(chunk, extra);
+    uint8x16_t ctrl_or_non_ascii =
+        vcltq_s8(vreinterpretq_s8_u8(chunk), vdupq_n_s8(0x20));
+    return vorrq_u8(vorrq_u8(quote, slash),
+                    vorrq_u8(extra_mask, ctrl_or_non_ascii));
+}
+#endif
+
+/**
+ Copies whole SIMD chunks of a string that need no escaping and returns the
+ position of the first byte that does (or the position where fewer than one
+ chunk is left).
+
+ Unlike the reader, the writer must not read past the end of the input string,
+ since the caller's buffer has no padding, so only full chunks are loaded.
+ The store, on the other hand, may always write a whole chunk: the output
+ buffer is sized for `str_len * 6 + 2` bytes and each consumed input byte
+ produces at most 6 output bytes, so at least `6 * (end - src) + 1` bytes are
+ still available, which exceeds the chunk size whenever a chunk is loaded.
+ Storing unconditionally keeps the loop at a single branch, and the exact stop
+ position is then cheap to derive because the bytes are already in place.
+
+ GCC reads static_inline as always_inline and would paste both instruction set
+ variants into the already large writer, so only GCC is asked to keep it out
+ of line; Clang makes the better choice by itself.
+ */
+#if YYJSON_IS_REAL_GCC
+#   define enc_copy_chunks_linkage static_noinline
+#else
+#   define enc_copy_chunks_linkage static_inline
+#endif
+
+enc_copy_chunks_linkage enc_pos_pair enc_copy_chunks(const u8 *src, u8 *dst,
+                                                     const u8 *end,
+                                                     bool esc_slash) {
+    enc_pos_pair pos;
+#if YYJSON_HAS_SIMD_AVX2
+    if (end - src >= ENC_CHUNK_SIZE) {
+        __m256i table = enc_stop_table_avx2(esc_slash);
+        do {
+            __m256i chunk =
+                _mm256_loadu_si256((const __m256i *)(const void *)src);
+            u32 mask = enc_stop_mask_avx2(chunk, table);
+            _mm256_storeu_si256((__m256i *)(void *)dst, chunk);
+            if (mask) {
+                u32 cnt = u64_tz_bits(mask);
+                src += cnt;
+                dst += cnt;
+                break;
+            }
+            src += ENC_CHUNK_SIZE;
+            dst += ENC_CHUNK_SIZE;
+        } while (end - src >= ENC_CHUNK_SIZE);
+    }
+#elif YYJSON_HAS_SIMD_SSE2
+    if (end - src >= ENC_CHUNK_SIZE) {
+        __m128i extra = _mm_set1_epi8(esc_slash ? '/' : '"');
+        do {
+            __m128i chunk =
+                _mm_loadu_si128((const __m128i *)(const void *)src);
+            u32 mask = enc_stop_mask_sse2(chunk, extra);
+            _mm_storeu_si128((__m128i *)(void *)dst, chunk);
+            if (mask) {
+                u32 cnt = u64_tz_bits(mask);
+                src += cnt;
+                dst += cnt;
+                break;
+            }
+            src += ENC_CHUNK_SIZE;
+            dst += ENC_CHUNK_SIZE;
+        } while (end - src >= ENC_CHUNK_SIZE);
+    }
+#else
+    if (end - src >= ENC_CHUNK_SIZE) {
+        uint8x16_t extra = vdupq_n_u8(esc_slash ? '/' : '"');
+        do {
+            uint8x16_t chunk = vld1q_u8(src);
+            u64 mask = neon_nibble_mask(enc_stop_vec_neon(chunk, extra));
+            vst1q_u8(dst, chunk);
+            if (mask) {
+                u32 cnt = u64_tz_bits(mask) >> 2;
+                src += cnt;
+                dst += cnt;
+                break;
+            }
+            src += ENC_CHUNK_SIZE;
+            dst += ENC_CHUNK_SIZE;
+        } while (end - src >= ENC_CHUNK_SIZE);
+    }
+#endif
+    pos.src = src;
+    pos.dst = dst;
+    return pos;
+}
+
+#undef enc_copy_chunks_linkage
+
+/** Defined after the writers, see there. */
+static_noinline bool enc_copy_two_chunks(u8 *dst, const u8 *src, usize len,
+                                         bool esc_slash);
+
+#endif
 
 /**
  Write UTF-8 string (requires len * 6 + 2 bytes buffer).
  @param cur Buffer cursor.
  @param esc Escape unicode.
  @param inv Allow invalid unicode.
+ @param two_chunks Try enc_copy_two_chunks() first. Only the writers of
+    mutable documents ask for it: a string of an immutable document that was
+    read from JSON and needs no escape is written by write_str_noesc(), so the
+    ones that reach this function would never pass the check.
  @param str A UTF-8 string, null-terminator is not required.
  @param str_len Length of string in bytes.
  @param enc_table Encode type table for character.
  @return The buffer cursor after string, or NULL on invalid unicode.
  */
-static_inline u8 *write_str(u8 *cur, bool esc, bool inv,
+static_inline u8 *write_str(u8 *cur, bool esc, bool inv, bool two_chunks,
                             const u8 *str, usize str_len,
                             const char_enc_type *enc_table,
                             const u8 *hex_table) {
@@ -9001,6 +11212,17 @@ static_inline u8 *write_str(u8 *cur, bool esc, bool inv,
     const u8 *src = str;
     const u8 *end = str + str_len;
     *cur++ = '"';
+
+#if YYJSON_HAS_SIMD
+    if (two_chunks && str_len - 16 <= 2 * ENC_CHUNK_SIZE - 16 &&
+        enc_copy_two_chunks(cur, src, str_len, enc_table[(u8)'/'] != 0)) {
+        cur += str_len;
+        *cur++ = '"';
+        return cur;
+    }
+#else
+    (void)two_chunks;
+#endif
 
 copy_ascii:
     /*
@@ -9023,6 +11245,16 @@ copy_ascii:
         repeat16_incr(expr_jump)
         byte_copy_16(cur, src);
         cur += 16; src += 16;
+#if YYJSON_HAS_SIMD
+        /*
+         Only strings that already passed the unrolled round above reach the
+         chunk copy, so text that escapes or leaves ASCII every few bytes
+         never pays for the chunk setup. The copy itself is kept out of this
+         loop so that its code does not compete with the unrolled round for
+         the instruction fetch window. See enc_copy_chunks().
+         */
+        if (end - src >= (ptrdiff_t)ENC_CHUNK_SIZE) goto copy_chunks;
+#endif
     }
 
     while (end - src >= 4) {
@@ -9043,6 +11275,22 @@ copy_ascii:
 
 #undef expr_jump
 #undef expr_stop
+
+#if YYJSON_HAS_SIMD
+copy_chunks:
+    /*
+     On return `src` either points at a byte that the table marks, which the
+     unrolled round resolves with a single lookup, or at the last bytes of the
+     string.
+     */
+    {
+        enc_pos_pair pos = enc_copy_chunks(src, cur, end,
+                                           enc_table[(u8)'/'] != 0);
+        src = pos.src;
+        cur = pos.dst;
+    }
+    goto copy_ascii;
+#endif
 
 copy_utf8:
     if (unlikely(src + 4 > end)) {
@@ -9236,10 +11484,14 @@ static_inline u8 *write_bool(u8 *cur, bool val) {
     Param spaces should not larger than 4. */
 static_inline u8 *write_indent(u8 *cur, usize level, usize spaces, bool tabs) {
     if (likely(!tabs)) {
-        while (level-- > 0) {
-            byte_copy_4(cur, "    ");
-            cur += spaces;
+        /* Written in 16-byte blocks, so up to 15 bytes past the indentation
+           are overwritten; the callers reserve 16 bytes after it. */
+        u8 *end = cur + level * spaces;
+        while (cur < end) {
+            byte_copy_16(cur, "                ");
+            cur += 16;
         }
+        return end;
     } else if (level) {
         while (level > 4) {
             byte_copy_4(cur, "\t\t\t\t");
@@ -9369,7 +11621,7 @@ static_inline u8 *write_root_single(yyjson_val *val,
             if (likely(cpy) && unsafe_yyjson_get_subtype(val)) {
                 cur = write_str_noesc(cur, str_ptr, str_len);
             } else {
-                cur = write_str(cur, esc, inv, str_ptr, str_len,
+                cur = write_str(cur, esc, inv, false, str_ptr, str_len,
                                 enc_table, hex_table);
                 if (unlikely(!cur)) goto fail_str;
             }
@@ -9523,7 +11775,7 @@ val_begin:
         if (likely(cpy) && unsafe_yyjson_get_subtype(val)) {
             cur = write_str_noesc(cur, str_ptr, str_len);
         } else {
-            cur = write_str(cur, esc, inv, str_ptr, str_len,
+            cur = write_str(cur, esc, inv, false, str_ptr, str_len,
                             enc_table, hex_table);
             if (unlikely(!cur)) goto fail_str;
         }
@@ -9744,7 +11996,7 @@ val_begin:
         if (likely(cpy) && unsafe_yyjson_get_subtype(val)) {
             cur = write_str_noesc(cur, str_ptr, str_len);
         } else {
-            cur = write_str(cur, esc, inv, str_ptr, str_len,
+            cur = write_str(cur, esc, inv, false, str_ptr, str_len,
                             enc_table, hex_table);
             if (unlikely(!cur)) goto fail_str;
         }
@@ -9767,7 +12019,7 @@ val_begin:
         no_indent = (bool)((u8)ctn_obj & (u8)ctn_len);
         ctn_len_tmp = unsafe_yyjson_get_len(val);
         ctn_obj_tmp = (val_type == YYJSON_TYPE_OBJ);
-        incr_len(2 * sizeof(*ctx) + (no_indent ? 0 : level * 4));
+        incr_len(2 * sizeof(*ctx) + 16 + (no_indent ? 0 : level * 4));
 #if YYJSON_WRITER_DEPTH_LIMIT
         ctn_depth++;
         if (unlikely(ctn_depth >= (usize)YYJSON_WRITER_DEPTH_LIMIT)) {
@@ -9819,7 +12071,7 @@ val_begin:
         str_len = unsafe_yyjson_get_len(val);
         str_ptr = (const u8 *)unsafe_yyjson_get_str(val);
         check_str_len(str_len);
-        incr_len(str_len + 3 + (no_indent ? 0 : level * 4));
+        incr_len(str_len + 16 + (no_indent ? 0 : level * 4));
         cur = write_indent(cur, no_indent ? 0 : level, spaces, tabs);
         cur = write_raw(cur, str_ptr, str_len);
         *cur++ = ',';
@@ -9842,7 +12094,7 @@ ctn_end:
         cur -= 2;
         *cur++ = '\n';
     }
-    incr_len(level * 4);
+    incr_len(level * 4 + 16);
     cur = write_indent(cur, --level, spaces, tabs);
     *cur++ = (u8)(']' | ((u8)ctn_obj << 5));
     if (unlikely((u8 *)ctx >= end)) goto doc_end;
@@ -9879,11 +12131,11 @@ fail_depth: return_err(DEPTH, MSG_DEPTH);
 #undef check_str_len
 }
 
-static char *write_root(const yyjson_val *val,
-                        yyjson_write_flag flg,
-                        const yyjson_alc *alc_ptr,
-                        char *buf, usize *dat_len,
-                        yyjson_write_err *err) {
+static_inline char *write_root_impl(const yyjson_val *val,
+                                    yyjson_write_flag flg,
+                                    const yyjson_alc *alc_ptr,
+                                    char *buf, usize *dat_len,
+                                    yyjson_write_err *err) {
     yyjson_write_err tmp_err;
     usize tmp_dat_len;
     yyjson_alc alc = alc_ptr ? *alc_ptr : YYJSON_DEFAULT_ALC;
@@ -9907,6 +12159,43 @@ static char *write_root(const yyjson_val *val,
     } else {
         return (char *)write_root_minify(root, flg, alc, buf, dat_len, err);
     }
+}
+
+/* Dispatch once so the compiler can eliminate option checks from the
+   default writer without adding branches inside the general writer. */
+static_noinline char *write_root_default(const yyjson_val *val,
+                                         const yyjson_alc *alc_ptr,
+                                         char *buf, usize *dat_len,
+                                         yyjson_write_err *err) {
+    return write_root_impl(val, 0, alc_ptr, buf, dat_len, err);
+}
+
+static_noinline char *write_root_options(const yyjson_val *val,
+                                         yyjson_write_flag flg,
+                                         const yyjson_alc *alc_ptr,
+                                         char *buf, usize *dat_len,
+                                         yyjson_write_err *err) {
+    return write_root_impl(val, flg, alc_ptr, buf, dat_len, err);
+}
+
+static_noinline char *write_root_unicode(const yyjson_val *val,
+                                         const yyjson_alc *alc_ptr,
+                                         char *buf, usize *dat_len,
+                                         yyjson_write_err *err) {
+    return write_root_impl(val, YYJSON_WRITE_ESCAPE_UNICODE, alc_ptr,
+                           buf, dat_len, err);
+}
+
+static_inline char *write_root(const yyjson_val *val, yyjson_write_flag flg,
+                               const yyjson_alc *alc_ptr, char *buf,
+                               usize *dat_len, yyjson_write_err *err) {
+    if (likely(flg == 0)) {
+        return write_root_default(val, alc_ptr, buf, dat_len, err);
+    }
+    if (flg == YYJSON_WRITE_ESCAPE_UNICODE) {
+        return write_root_unicode(val, alc_ptr, buf, dat_len, err);
+    }
+    return write_root_options(val, flg, alc_ptr, buf, dat_len, err);
 }
 
 
@@ -10181,7 +12470,7 @@ val_begin:
         if (likely(cpy) && unsafe_yyjson_get_subtype(val)) {
             cur = write_str_noesc(cur, str_ptr, str_len);
         } else {
-            cur = write_str(cur, esc, inv, str_ptr, str_len,
+            cur = write_str(cur, esc, inv, true, str_ptr, str_len,
                             enc_table, hex_table);
             if (unlikely(!cur)) goto fail_str;
         }
@@ -10298,6 +12587,75 @@ fail_depth: return_err(DEPTH, MSG_DEPTH);
 #undef check_str_len
 }
 
+#if YYJSON_HAS_SIMD
+
+/**
+ Copies a string of 16 to `2 * ENC_CHUNK_SIZE` bytes as its first and its last
+ chunk, which overlap, if none of its bytes ends a copyable ASCII run, and
+ returns whether it did. Most short strings, such as names and URLs, are
+ written this way without entering the loops of the string writer. The store
+ is in bounds for the same reason as in enc_copy_chunks().
+
+ It is kept out of line because inlining it into the writers made them larger
+ and moved their hot loops, which cost up to 4 % on documents with few such
+ strings. For the same reason it is defined here rather than before
+ write_str(): the speed of write_root() depends on where it is placed, by up
+ to 15 % on GCC, and code added in front of it moves it.
+ */
+static_noinline bool enc_copy_two_chunks(u8 *dst, const u8 *src, usize len,
+                                         bool esc_slash) {
+#if YYJSON_HAS_SIMD_AVX2
+    __m256i table = enc_stop_table_avx2(esc_slash);
+    if (len >= 32) {
+        __m256i first = _mm256_loadu_si256((const __m256i *)(const void *)src);
+        __m256i last = _mm256_loadu_si256(
+            (const __m256i *)(const void *)(src + len - 32));
+        if (enc_stop_mask_avx2(first, table) |
+            enc_stop_mask_avx2(last, table)) return false;
+        _mm256_storeu_si256((__m256i *)(void *)dst, first);
+        _mm256_storeu_si256((__m256i *)(void *)(dst + len - 32), last);
+    } else {
+        __m128i table16 = _mm256_castsi256_si128(table);
+        __m128i limit = _mm_set1_epi8(0x20);
+        __m128i first = _mm_loadu_si128((const __m128i *)(const void *)src);
+        __m128i last = _mm_loadu_si128(
+            (const __m128i *)(const void *)(src + len - 16));
+        __m128i stop = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(first,
+                                        _mm_shuffle_epi8(table16, first)),
+                         _mm_cmpgt_epi8(limit, first)),
+            _mm_or_si128(_mm_cmpeq_epi8(last,
+                                        _mm_shuffle_epi8(table16, last)),
+                         _mm_cmpgt_epi8(limit, last)));
+        if (_mm_movemask_epi8(stop)) return false;
+        _mm_storeu_si128((__m128i *)(void *)dst, first);
+        _mm_storeu_si128((__m128i *)(void *)(dst + len - 16), last);
+    }
+#elif YYJSON_HAS_SIMD_SSE2
+    __m128i extra = _mm_set1_epi8(esc_slash ? '/' : '"');
+    __m128i first = _mm_loadu_si128((const __m128i *)(const void *)src);
+    __m128i last = _mm_loadu_si128(
+        (const __m128i *)(const void *)(src + len - 16));
+    if (enc_stop_mask_sse2(first, extra) |
+        enc_stop_mask_sse2(last, extra)) return false;
+    _mm_storeu_si128((__m128i *)(void *)dst, first);
+    _mm_storeu_si128((__m128i *)(void *)(dst + len - 16), last);
+#else
+    uint8x16_t extra = vdupq_n_u8(esc_slash ? '/' : '"');
+    uint8x16_t first = vld1q_u8(src);
+    uint8x16_t last = vld1q_u8(src + len - 16);
+    if (neon_nibble_mask(vorrq_u8(enc_stop_vec_neon(first, extra),
+                                  enc_stop_vec_neon(last, extra)))) {
+        return false;
+    }
+    vst1q_u8(dst, first);
+    vst1q_u8(dst + len - 16, last);
+#endif
+    return true;
+}
+
+#endif
+
 /** Write JSON document pretty.
     The root of this document should be a non-empty container. */
 static_inline u8 *mut_write_root_pretty(const yyjson_mut_val *root,
@@ -10408,7 +12766,7 @@ val_begin:
         if (likely(cpy) && unsafe_yyjson_get_subtype(val)) {
             cur = write_str_noesc(cur, str_ptr, str_len);
         } else {
-            cur = write_str(cur, esc, inv, str_ptr, str_len,
+            cur = write_str(cur, esc, inv, true, str_ptr, str_len,
                             enc_table, hex_table);
             if (unlikely(!cur)) goto fail_str;
         }
@@ -10431,7 +12789,7 @@ val_begin:
         no_indent = (bool)((u8)ctn_obj & (u8)ctn_len);
         ctn_len_tmp = unsafe_yyjson_get_len(val);
         ctn_obj_tmp = (val_type == YYJSON_TYPE_OBJ);
-        incr_len(2 * sizeof(*ctx) + (no_indent ? 0 : level * 4));
+        incr_len(2 * sizeof(*ctx) + 16 + (no_indent ? 0 : level * 4));
 #if YYJSON_WRITER_DEPTH_LIMIT
         ctn_depth++;
         if (unlikely(ctn_depth >= (usize)YYJSON_WRITER_DEPTH_LIMIT)) {
@@ -10485,7 +12843,7 @@ val_begin:
         str_len = unsafe_yyjson_get_len(val);
         str_ptr = (const u8 *)unsafe_yyjson_get_str(val);
         check_str_len(str_len);
-        incr_len(str_len + 3 + (no_indent ? 0 : level * 4));
+        incr_len(str_len + 16 + (no_indent ? 0 : level * 4));
         cur = write_indent(cur, no_indent ? 0 : level, spaces, tabs);
         cur = write_raw(cur, str_ptr, str_len);
         *cur++ = ',';
@@ -10508,7 +12866,7 @@ ctn_end:
         cur -= 2;
         *cur++ = '\n';
     }
-    incr_len(level * 4);
+    incr_len(level * 4 + 16);
     cur = write_indent(cur, --level, spaces, tabs);
     *cur++ = (u8)(']' | ((u8)ctn_obj << 5));
     if (unlikely((u8 *)ctx >= end)) goto doc_end;
